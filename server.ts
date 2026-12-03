@@ -17,7 +17,17 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
-const SESSION_SECRET = process.env.OTP_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET = process.env.OTP_SECRET || (isProduction ? '' : crypto.randomBytes(32).toString('hex'));
+const allowedOrigins = new Set(
+  (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
+if (isProduction && !SESSION_SECRET) {
+  throw new Error('OTP_SECRET must be configured before starting in production.');
+}
 
 function normalizeDigits(val: unknown): string {
   return String(val ?? '')
@@ -105,8 +115,8 @@ app.use((req, res, next) => {
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   if (origin && host) {
     try {
-      const originHost = new URL(origin).host;
-      if (originHost === host) {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.host === host || allowedOrigins.has(parsedOrigin.origin)) {
         res.header('Access-Control-Allow-Origin', origin);
         res.header('Vary', 'Origin');
       }
@@ -125,7 +135,10 @@ app.use((req, res, next) => {
 const httpServer = http.createServer(app);
 const io = new SocketIOServer(httpServer, {
   cors: {
-    origin: true,
+    origin: (origin, callback) => {
+      const isAllowed = !origin || allowedOrigins.has(origin) || !isProduction;
+      callback(isAllowed ? null : new Error('Origin is not allowed.'), isAllowed);
+    },
     methods: ['GET', 'POST'],
   },
 });
@@ -743,6 +756,9 @@ app.post('/api/auth/send-otp', async (req: Request, res: Response) => {
   if (!/^09\d{9}$/.test(phone)) {
     return res.status(400).json({ error: 'شماره موبایل وارد شده معتبر نمی‌باشد. فرمت صحیح: 09xxxxxxxxx' });
   }
+  if (isProduction && !process.env.AMOOT_TOKEN) {
+    return res.status(503).json({ error: 'ارسال پیامک برای ورود هنوز پیکربندی نشده است.' });
+  }
 
   // Generate 5-digit OTP using crypto.randomInt
   const code = String(crypto.randomInt(10000, 100000));
@@ -800,6 +816,9 @@ app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
   }
 
   const isTestMode = !process.env.AMOOT_TOKEN;
+  if (isProduction && isTestMode) {
+    return res.status(503).json({ error: 'ارسال پیامک برای ورود هنوز پیکربندی نشده است.' });
+  }
   const stored = otpStore.get(phone);
   const isFixedTestCode = isTestMode && (code === '12345' || code === '123456');
 
@@ -1237,6 +1256,9 @@ app.post('/api/admin/auth/send-otp', async (req: Request, res: Response) => {
   if (!/^09\d{9}$/.test(phone)) {
     return res.status(400).json({ error: 'شماره موبایل معتبر ۱۱ رقمی وارد نمایید.' });
   }
+  if (isProduction && !process.env.AMOOT_TOKEN) {
+    return res.status(503).json({ error: 'ارسال پیامک برای ورود مدیران هنوز پیکربندی نشده است.' });
+  }
 
   let matched: AdminAccountRecord | undefined;
   for (const adm of admins.values()) {
@@ -1316,6 +1338,9 @@ app.post('/api/admin/auth/verify-otp', (req: Request, res: Response) => {
   }
 
   const isTestMode = !process.env.AMOOT_TOKEN;
+  if (isProduction && isTestMode) {
+    return res.status(503).json({ error: 'ارسال پیامک برای ورود مدیران هنوز پیکربندی نشده است.' });
+  }
   const stored = adminOtpStore.get(phone);
   const isFixedTestCode = isTestMode && (code === '12345' || code === '123456');
 
@@ -2065,6 +2090,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-});
+export { app };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exitCode = 1;
+  });
+}

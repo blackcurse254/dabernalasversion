@@ -14,7 +14,7 @@
   }
   
   body {
-    background: radial-gradient(circle at 50% 0%, #191307 0%, #090a0e 55%, #030406 100%);
+    background: radial-gradient(circle at 50% 0%, #10283a 0%, #091522 48%, #060c14 100%);
     color: #F8FAFC;
     font-family: 'Vazirmatn', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     overflow-x: clip;
@@ -39,38 +39,37 @@
 
 /* 3D Tactile Buttons - Luxury Gold, Emerald & Obsidian */
 .btn-3d-gold {
-  background: linear-gradient(180deg, #ffe066 0%, #f59e0b 45%, #b45309 100%);
-  box-shadow: 0 5px 0 #78350f, 0 12px 24px rgba(245, 158, 11, 0.45);
-  color: #0d0b04;
+  background: linear-gradient(180deg, #67e8d1 0%, #14b8a6 52%, #0f766e 100%);
+  box-shadow: 0 4px 0 #115e59, 0 10px 22px rgba(20, 184, 166, 0.25);
+  color: #06201f;
   font-weight: 900;
   transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .btn-3d-gold:active {
-  transform: translateY(4px);
-  box-shadow: 0 1px 0 #78350f, 0 4px 10px rgba(245, 158, 11, 0.25);
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 #115e59, 0 4px 10px rgba(20, 184, 166, 0.18);
 }
 
 .btn-3d-green {
-  background: linear-gradient(180deg, #10b981 0%, #059669 100%);
-  box-shadow: 0 5px 0 #047857, 0 12px 22px rgba(16, 185, 129, 0.35);
+  background: linear-gradient(180deg, #34d399 0%, #059669 100%);
+  box-shadow: 0 4px 0 #047857, 0 10px 20px rgba(16, 185, 129, 0.22);
   transition: all 0.15s ease-in-out;
 }
 .btn-3d-green:active {
-  transform: translateY(4px);
+  transform: translateY(3px);
   box-shadow: 0 1px 0 #047857, 0 4px 10px rgba(16, 185, 129, 0.2);
 }
 
 .btn-3d-purple {
-  /* Royal Gold & Amber luxury action button */
-  background: linear-gradient(180deg, #fbbf24 0%, #d97706 50%, #92400e 100%);
-  box-shadow: 0 5px 0 #78350f, 0 12px 24px rgba(217, 119, 6, 0.4);
-  color: #0f0c04;
+  background: linear-gradient(180deg, #67e8d1 0%, #14b8a6 52%, #0f766e 100%);
+  box-shadow: 0 4px 0 #115e59, 0 10px 22px rgba(20, 184, 166, 0.25);
+  color: #06201f;
   font-weight: 900;
   transition: all 0.15s ease-in-out;
 }
 .btn-3d-purple:active {
-  transform: translateY(4px);
-  box-shadow: 0 1px 0 #78350f, 0 4px 10px rgba(217, 119, 6, 0.25);
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 #115e59, 0 4px 10px rgba(20, 184, 166, 0.18);
 }
 
 .btn-3d-orange {
@@ -85,8 +84,8 @@
 
 /* 3D Ball Sphere Lighting - 24K Gold Polish */
 .ball-3d {
-  background: radial-gradient(circle at 35% 25%, #ffffff 0%, #fff0a8 20%, #f59e0b 55%, #b45309 85%, #451a03 100%);
-  box-shadow: inset -4px -4px 10px rgba(0, 0, 0, 0.7), inset 3px 3px 8px rgba(255, 255, 255, 0.9), 0 14px 28px rgba(245, 158, 11, 0.5);
+  background: radial-gradient(circle at 35% 25%, #ecfeff 0%, #99f6e4 20%, #14b8a6 55%, #0f766e 85%, #042f2e 100%);
+  box-shadow: inset -4px -4px 10px rgba(0, 0, 0, 0.55), inset 3px 3px 8px rgba(255, 255, 255, 0.72), 0 10px 22px rgba(20, 184, 166, 0.3);
 }
 
 .ball-3d-emerald {
@@ -101,23 +100,23 @@
 
 /* 3D Cards & Panels - Deep OLED Royal Obsidian with Gold Foil Edges */
 .card-3d {
-  background: linear-gradient(145deg, rgba(16, 19, 26, 0.92) 0%, rgba(9, 11, 15, 0.98) 100%);
-  border: 1px solid rgba(212, 175, 55, 0.24);
-  box-shadow: 0 16px 36px -6px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 223, 0, 0.14);
+  background: linear-gradient(145deg, rgba(17, 32, 46, 0.96) 0%, rgba(10, 20, 31, 0.98) 100%);
+  border: 1px solid rgba(103, 232, 213, 0.18);
+  box-shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
 }
 
 .card-3d-interactive {
-  background: linear-gradient(145deg, rgba(20, 24, 32, 0.92) 0%, rgba(10, 12, 17, 0.98) 100%);
-  border: 1px solid rgba(212, 175, 55, 0.2);
-  box-shadow: 0 12px 28px -5px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(255, 223, 0, 0.1);
+  background: linear-gradient(145deg, rgba(20, 39, 54, 0.96) 0%, rgba(10, 20, 31, 0.98) 100%);
+  border: 1px solid rgba(103, 232, 213, 0.16);
+  box-shadow: 0 10px 24px -8px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .card-3d-interactive:hover {
   transform: translateY(-3px);
-  border-color: rgba(245, 158, 11, 0.65);
-  box-shadow: 0 20px 42px -6px rgba(245, 158, 11, 0.25), inset 0 1px 0 rgba(255, 223, 0, 0.25);
+  border-color: rgba(45, 212, 191, 0.55);
+  box-shadow: 0 18px 36px -8px rgba(20, 184, 166, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 /* Luxury 24K Casino Gold Card */
@@ -142,7 +141,7 @@
   box-shadow: 0 0 30px -5px rgba(245, 158, 11, 0.4);
 }
 .glow-gold {
-  box-shadow: 0 0 35px -2px rgba(245, 158, 11, 0.5);
+  box-shadow: 0 0 28px -4px rgba(20, 184, 166, 0.3);
 }
 .glow-gold-luxury {
   box-shadow: 0 0 45px rgba(245, 158, 11, 0.45), 0 0 15px rgba(255, 223, 0, 0.3);
@@ -161,7 +160,29 @@
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #b45309;
+  background: #14b8a6;
+}
+
+button,
+a,
+input {
+  touch-action: manipulation;
+}
+
+:focus-visible {
+  outline: 2px solid #5eead4;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* ==========================================================================

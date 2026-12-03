@@ -17,7 +17,6 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   onChangeTab,
   spinsCount = 0,
 }) => {
-  // Matching the 5 tabs from tombolaplus.com screenshots
   const navItems: { id: TabType; label: string; icon: string }[] = [
     { id: 'home', label: 'خانه', icon: '🏠' },
     { id: 'wheel', label: 'گردونه', icon: '🎡' },
@@ -27,17 +26,20 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   ];
 
   return (
-    <nav className="fixed bottom-0 left-0 right-0 z-40 bg-[#06070a]/98 backdrop-blur-xl border-t border-amber-500/25 pb-safe shadow-2xl shadow-black">
-      <div className="max-w-lg mx-auto grid grid-cols-5 h-14 items-center px-1">
+    <nav aria-label="پیمایش اصلی" className="fixed bottom-0 left-0 right-0 z-40 bg-[#091522]/98 backdrop-blur-xl border-t border-slate-700/80 pb-safe shadow-xl shadow-black/30">
+      <div className="max-w-lg mx-auto grid grid-cols-5 h-16 items-center px-1">
         {navItems.map((item) => {
           const isActive = activeTab === item.id;
 
           return (
             <button
               key={item.id}
+              type="button"
               onClick={() => onChangeTab(item.id)}
+              aria-current={isActive ? 'page' : undefined}
+              aria-label={item.label}
               className={`relative flex flex-col items-center justify-center h-full min-h-[44px] transition-all select-none ${
-                isActive ? 'text-[#f59e0b]' : 'text-slate-400 hover:text-slate-200'
+                isActive ? 'text-teal-200' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               {/* Badge for Wheel spins */}
@@ -55,7 +57,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
               {/* Label */}
               <span
                 className={`text-[10px] tracking-tight mt-0.5 whitespace-nowrap ${
-                  isActive ? 'font-black text-[#f59e0b]' : 'font-medium text-slate-400'
+                  isActive ? 'font-black text-teal-200' : 'font-medium text-slate-400'
                 }`}
               >
                 {item.label}
@@ -63,7 +65,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
 
               {/* Underline bar for active state */}
               {isActive && (
-                <span className="absolute bottom-0.5 w-6 h-0.5 rounded-full bg-[#f59e0b] shadow-[0_0_8px_#f59e0b]" />
+                <span className="absolute bottom-1 w-6 h-0.5 rounded-full bg-teal-300 shadow-[0_0_8px_#2dd4bf]" />
               )}
             </button>
           );

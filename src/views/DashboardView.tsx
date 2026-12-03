@@ -35,10 +35,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         {/* Right Column (in RTL): Profile, Vault & Start Game */}
         <div className="lg:col-span-7 space-y-4">
           {/* 1. User Profile Card (Royal Black & Gold Foil Style) */}
-          <div
-            onClick={() => onNavigateTab('profile')}
-            className="cursor-pointer card-3d rounded-3xl p-4 sm:p-5 flex items-center justify-between gap-3 transition-all hover:border-amber-400/60 border border-amber-500/30 shadow-2xl"
-          >
+          <div className="card-3d rounded-3xl p-4 sm:p-5 flex items-center justify-between gap-3 border border-amber-500/30 shadow-2xl">
             <div className="flex items-center gap-3 min-w-0">
               {/* 3D Gold Ball Avatar */}
               <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full ball-3d p-0.5 shadow-xl flex items-center justify-center shrink-0 border border-amber-300">
@@ -69,10 +66,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   ورود با پیامک
                 </button>
               ) : (
-                <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('profile')}
+                  className="min-h-[44px] text-[11px] px-3 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold inline-flex items-center gap-1"
+                >
                   <Crown className="w-3 h-3 text-amber-400" />
-                  <span>عضو VIP</span>
-                </span>
+                  <span>پروفایل</span>
+                </button>
               )}
             </div>
           </div>
@@ -147,8 +148,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {enabledRooms.slice(0, 4).map((room) => (
               <div
                 key={room.id}
-                onClick={() => onSelectRoom(room.id)}
-                className="cursor-pointer card-3d-interactive rounded-2xl p-3.5 border border-amber-500/25 text-right flex flex-col justify-between space-y-2"
+                className="card-3d-interactive rounded-2xl p-3.5 border border-amber-500/25 text-right flex flex-col justify-between space-y-2"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs sm:text-sm font-black text-white truncate">{room.name}</span>
@@ -165,11 +165,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <Users className="w-3 h-3 text-amber-400/70" />
                     {room.status === 'playing'
                       ? 'در حال قرعه‌کشی'
-                      : `شروع تا ${room.countdown.toLocaleString('fa-IR')}ث`}
+                      : `شروع تا ${(room.countdown ?? 0).toLocaleString('fa-IR')}ث`}
                   </span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectRoom(room.id)}
+                  className="w-full min-h-[44px] rounded-xl btn-3d-green text-white text-xs font-black"
+                >
+                  ورود به اتاق
+                </button>
               </div>
             ))}
+            {enabledRooms.length === 0 && (
+              <div className="sm:col-span-2 lg:col-span-1 card-3d rounded-2xl p-4 text-center">
+                <p className="text-sm font-bold text-slate-200">فعلاً اتاق بازی فعالی وجود ندارد.</p>
+                <p className="mt-1 text-xs text-slate-400">کمی بعد دوباره سر بزنید.</p>
+              </div>
+            )}
           </div>
         </div>
       </div>

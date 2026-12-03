@@ -125,16 +125,16 @@ export const AuthView: React.FC<AuthViewProps> = ({ siteSettings, onSuccess }) =
   };
 
   return (
-    <div className="min-h-dvh w-full bg-[#030406] text-slate-100 flex flex-col items-center justify-center p-4 pt-safe pb-safe relative overflow-hidden font-['Vazirmatn',sans-serif] selection:bg-amber-500 selection:text-black">
+    <div className="min-h-dvh w-full bg-[#07111c] text-slate-100 flex flex-col items-center justify-center p-4 pt-safe pb-safe relative overflow-x-hidden overflow-y-auto font-['Vazirmatn',sans-serif] selection:bg-teal-400 selection:text-slate-950">
       {/* Dynamic Background Luxury Radial Glow & Rays */}
       <div className="absolute inset-0 pointer-events-none overflow-hidden">
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] rounded-full gold-radial-aura opacity-30" />
-        <div className="absolute -top-40 -right-40 w-96 h-96 rounded-full bg-amber-600/15 blur-3xl pointer-events-none" />
-        <div className="absolute -bottom-40 -left-40 w-96 h-96 rounded-full bg-yellow-600/10 blur-3xl pointer-events-none" />
+        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] rounded-full bg-teal-400/10 blur-3xl" />
+        <div className="absolute -top-40 -right-40 w-96 h-96 rounded-full bg-cyan-600/10 blur-3xl pointer-events-none" />
+        <div className="absolute -bottom-40 -left-40 w-96 h-96 rounded-full bg-blue-600/10 blur-3xl pointer-events-none" />
       </div>
 
       {/* Main Container */}
-      <div className="relative z-10 w-full max-w-md my-auto">
+      <div className="relative z-10 w-full max-w-md my-auto shrink-0">
         {/* Brand Header */}
         <div className="text-center mb-6">
           <div className="inline-flex items-center justify-center mb-3 relative">
@@ -146,10 +146,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ siteSettings, onSuccess }) =
             </div>
           </div>
 
-          <h1 className="text-2xl sm:text-3xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-[#FFE600] to-amber-400 tracking-tight">
+          <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight">
             {siteTitle}
           </h1>
-          <p className="text-xs sm:text-sm text-amber-200/75 mt-1 font-bold">
+          <p className="text-xs sm:text-sm text-slate-300 mt-1 font-medium">
             {siteSubtitle}
           </p>
         </div>
@@ -227,6 +227,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ siteSettings, onSuccess }) =
                 <div className="relative">
                   <input
                     type="tel"
+                    autoComplete="tel"
                     inputMode="tel"
                     value={phone}
                     onChange={(e) => setPhone(normalizeIranPhone(e.target.value))}
@@ -278,6 +279,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ siteSettings, onSuccess }) =
                 </label>
                 <input
                   type="text"
+                  autoComplete="one-time-code"
                   inputMode="numeric"
                   value={code}
                   onChange={(e) => setCode(normalizeDigits(e.target.value).replace(/\D/g, '').slice(0, 6))}

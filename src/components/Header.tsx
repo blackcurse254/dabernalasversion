@@ -47,13 +47,13 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <>
-      <header className="sticky top-0 z-40 w-full bg-[#06070a]/95 backdrop-blur-xl border-b border-amber-500/25 pt-safe px-2.5 sm:px-3 py-1.5 sm:py-2 shadow-xl shadow-black/40">
+      <header className="sticky top-0 z-40 w-full bg-[#091522]/95 backdrop-blur-xl border-b border-teal-400/20 pt-safe px-2.5 sm:px-3 py-1.5 sm:py-2 shadow-lg shadow-black/30">
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-1.5 sm:gap-2 min-w-0">
           {/* Right/Start in RTL: Support & Referral */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               onClick={() => setShowSupportModal(true)}
-              className="min-h-[38px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-gradient-to-b from-[#181b22] to-[#0d0e12] hover:from-[#222630] hover:to-[#14161d] text-slate-200 border border-amber-500/30 text-xs font-semibold shadow-sm active:scale-95 transition-all"
+              className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-600/70 text-xs font-semibold shadow-sm active:scale-95 transition-all"
               title="پشتیبانی آنلاین"
             >
               <Headphones className="w-3.5 h-3.5 text-amber-400" />
@@ -62,7 +62,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             <button
               onClick={() => setShowReferralModal(true)}
-              className="min-h-[38px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-gradient-to-b from-[#2a1e06] to-[#161003] hover:from-[#3a2b0a] hover:to-[#221804] text-amber-300 border border-amber-500/50 text-[11px] sm:text-xs font-bold shadow-sm active:scale-95 transition-all"
+              className="min-h-[44px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-teal-500/10 hover:bg-teal-500/20 text-teal-100 border border-teal-400/30 text-[11px] sm:text-xs font-bold shadow-sm active:scale-95 transition-all"
               title="کد معرف"
             >
               <span className="hidden sm:inline">کد معرف</span>
@@ -72,11 +72,11 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Center Brand Title & Logo */}
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl ball-3d flex items-center justify-center font-black text-slate-950 text-sm sm:text-base shadow-lg border border-amber-300 shrink-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl ball-3d flex items-center justify-center font-black text-slate-950 text-sm sm:text-base shadow-md border border-teal-100/70 shrink-0">
               {siteTitle[0] || 'د'}
             </div>
             <div className="text-right min-w-0">
-              <span className="text-xs sm:text-base font-black bg-gradient-to-r from-[#ffe066] via-[#f59e0b] to-[#fbbf24] bg-clip-text text-transparent drop-shadow-sm block truncate">
+              <span className="text-xs sm:text-base font-black text-white block truncate">
                 {siteTitle}
               </span>
               <span className="hidden sm:block text-[9px] text-amber-300/80 font-bold -mt-0.5 truncate">
@@ -92,10 +92,10 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               onClick={handleTestVoice}
               title="تست گوینده صوتی فارسی"
-              className={`min-h-[38px] flex items-center gap-1 px-2 py-1 rounded-xl border text-[11px] font-bold transition-all active:scale-95 ${
+              className={`hidden sm:flex min-h-[44px] items-center gap-1 px-2 py-1 rounded-xl border text-[11px] font-bold transition-all active:scale-95 ${
                 isVoiceTesting
-                  ? 'bg-amber-500/20 text-amber-300 border-amber-500 animate-pulse'
-                  : 'bg-[#111319] text-slate-300 border-amber-500/25 hover:border-amber-500/50'
+                  ? 'bg-teal-500/20 text-teal-100 border-teal-400 animate-pulse'
+                  : 'bg-slate-800 text-slate-300 border-slate-600 hover:border-teal-400/60'
               }`}
             >
               <Mic className="w-3.5 h-3.5 text-amber-400" />
@@ -105,15 +105,15 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               onClick={onToggleMute}
               title={isMuted ? 'روشن کردن صدای گوینده' : 'قطع صدای گوینده'}
-              className="min-w-[38px] min-h-[38px] rounded-xl bg-[#111319] border border-amber-500/25 flex items-center justify-center text-slate-300 hover:text-white transition-colors"
+              className="min-w-[44px] min-h-[44px] rounded-xl bg-slate-800 border border-slate-600 flex items-center justify-center text-slate-300 hover:text-white transition-colors"
             >
               {isMuted ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4 text-amber-400" />}
             </button>
 
             <span
               title={isConnected ? `متصل به سرور ${siteTitle}` : 'در حال اتصال به سرور...'}
-              className={`w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full shrink-0 ${
-                isConnected ? 'bg-amber-400 shadow-[0_0_8px_#f59e0b]' : 'bg-rose-500 animate-pulse'
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                isConnected ? 'bg-teal-400 shadow-[0_0_8px_#2dd4bf]' : 'bg-rose-500 animate-pulse'
               }`}
             />
           </div>
@@ -122,7 +122,7 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Compact Announcement Strip */}
         {showAnnouncement && announcementText && (
           <div className="mt-1 sm:mt-1.5 max-w-4xl mx-auto">
-            <div className="py-0.5 px-2.5 rounded-lg bg-gradient-to-r from-[#1c1404] via-[#2a1d06] to-[#1c1404] border border-amber-500/35 text-amber-300 text-[10px] sm:text-[11px] font-bold text-center truncate flex items-center justify-center gap-1.5 shadow-inner">
+            <div className="py-1 px-2.5 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-200 text-[10px] sm:text-[11px] font-bold text-center truncate flex items-center justify-center gap-1.5 shadow-inner">
               <span className="shrink-0">📢</span>
               <span className="truncate">{announcementText}</span>
             </div>

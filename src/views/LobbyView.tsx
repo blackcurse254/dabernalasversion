@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { ArrowRight, Trophy, Sparkles, Users, Clock, Crown } from 'lucide-react';
+import { ArrowRight, Trophy, Sparkles, Users, Clock, Crown, DoorOpen } from 'lucide-react';
 import { GameRoom } from '../types';
 
 interface LobbyViewProps {
@@ -37,7 +37,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
         <div className="text-center absolute inset-x-0 pointer-events-none">
           <h1 className="text-base sm:text-lg font-black text-white">تالارهای بازی دبرنا لند</h1>
-          <p className="text-[11px] text-amber-300/80 font-bold">اتاق مورد نظر خود را انتخاب کنید</p>
+          <p className="text-[11px] text-slate-400 font-medium">اتاق مورد نظر خود را انتخاب کنید</p>
         </div>
 
         <div className="w-11" />
@@ -46,34 +46,33 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
       {/* 1. 3D Golden VIP Room (Luxury Casino Style) */}
       {goldRoom && (
         <div
-          onClick={() => onSelectRoom(goldRoom.id)}
-          className="cursor-pointer rounded-3xl bg-gradient-to-r from-[#2a1d04] via-[#453109] to-[#1c1303] border-2 border-amber-400 p-4 sm:p-5 shadow-2xl flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3.5 relative overflow-hidden transition-all hover:border-amber-300 glow-gold-luxury"
+          className="rounded-3xl bg-gradient-to-r from-[#173b3d] via-[#17474a] to-[#102b38] border border-teal-300/40 p-4 sm:p-5 shadow-xl flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3.5 relative overflow-hidden transition-all"
         >
-          <div className="absolute top-0 right-0 w-36 h-36 bg-amber-400/15 blur-2xl pointer-events-none" />
+          <div className="absolute top-0 right-0 w-36 h-36 bg-teal-300/10 blur-2xl pointer-events-none" />
 
           {/* Right (in RTL): Gold Trophy Icon, Title & Badges */}
           <div className="flex items-center gap-3 relative z-10 min-w-0">
-            <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full ball-3d border-2 border-amber-300 flex items-center justify-center text-slate-950 shadow-xl shrink-0">
+            <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full ball-3d border border-teal-100/70 flex items-center justify-center text-slate-950 shadow-lg shrink-0">
               <Trophy className="w-6 h-6 sm:w-7 sm:h-7" />
             </div>
 
             <div className="text-right min-w-0 flex-1">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-sm sm:text-base font-black text-[#FFE600] drop-shadow-sm truncate">
+                <span className="text-sm sm:text-base font-black text-white truncate">
                   {goldRoom.name || 'اتاق دبرنا طلایی VIP'}
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-black shadow-sm inline-flex items-center gap-0.5 shrink-0">
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 font-black shadow-sm inline-flex items-center gap-0.5 shrink-0">
                   <Crown className="w-3 h-3" />
                   ویژه
                 </span>
               </div>
-              <div className="text-[11px] text-amber-200 mt-0.5 flex items-center gap-1 font-bold truncate">
-                <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <div className="text-[11px] text-teal-100 mt-0.5 flex items-center gap-1 font-bold truncate">
+                <Sparkles className="w-3.5 h-3.5 text-teal-200 shrink-0" />
                 <span className="truncate">
                   جایزه دبرنا پر: {goldRoom.tombolaPrize.toLocaleString('fa-IR')} تومان
                 </span>
               </div>
-              <div className="flex items-center gap-2 text-[10px] text-amber-300/80 mt-1 font-mono">
+              <div className="flex items-center gap-2 text-[10px] text-slate-300 mt-1 font-mono">
                 <span className="flex items-center gap-1">
                   <Users className="w-3 h-3" />
                   {(goldRoom.connectedPlayers?.length || 0).toLocaleString('fa-IR')} آنلاین
@@ -82,7 +81,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                 <span>
                   {goldRoom.status === 'playing'
                     ? 'در حال قرعه‌کشی'
-                    : `شروع: ${goldRoom.countdown.toLocaleString('fa-IR')}ث`}
+                    : `شروع: ${(goldRoom.countdown ?? 0).toLocaleString('fa-IR')}ث`}
                 </span>
               </div>
             </div>
@@ -90,12 +89,11 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
           {/* Left (in RTL): 3D Gold Button */}
           <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectRoom(goldRoom.id);
-            }}
-            className="min-h-[44px] px-6 rounded-2xl btn-3d-gold text-slate-950 font-black text-xs sm:text-sm shadow-xl active:scale-95 shrink-0 relative z-10"
+            type="button"
+            onClick={() => onSelectRoom(goldRoom.id)}
+            className="min-h-[48px] px-6 rounded-2xl btn-3d-gold text-slate-950 font-black text-xs sm:text-sm shadow-lg active:scale-95 shrink-0 relative z-10 inline-flex items-center justify-center gap-2"
           >
+            <DoorOpen className="w-4 h-4" />
             ورود به تالار
           </button>
         </div>
@@ -106,16 +104,15 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
         {regularRooms.map((room) => {
           const isPlaying = room.status === 'playing';
           const soldCards =
-            room.tickets?.length ??
-            room.participants?.reduce((sum, p) => sum + p.cardsCount, 0) ??
+            room.tickets?.length ||
+            room.participants?.reduce((sum, p) => sum + p.cardsCount, 0) ||
             0;
           const onlineCount = room.connectedPlayers?.length || 0;
 
           return (
             <div
               key={room.id}
-              onClick={() => onSelectRoom(room.id)}
-              className="group cursor-pointer card-3d-interactive rounded-2xl p-3.5 sm:p-4 shadow-xl flex items-center justify-between gap-3 border border-amber-500/25 hover:border-amber-400/60"
+              className="group card-3d-interactive rounded-2xl p-3.5 sm:p-4 shadow-lg flex items-center justify-between gap-3 border border-teal-500/20"
             >
               {/* Right Column (in RTL): Stake Card & Real-time status */}
               <div className="flex-1 min-w-0 flex flex-col gap-1.5">
@@ -127,10 +124,10 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     دبرنا
                   </div>
                   <div className="text-left min-w-0">
-                    <div className="text-[10px] text-slate-400">بهای هر کارت</div>
-                    <div className="text-xs sm:text-sm font-black text-[#FFE600] font-mono tabular-nums truncate">
+                    <div className="text-[10px] text-slate-300">بهای هر کارت</div>
+                    <div className="text-xs sm:text-sm font-black text-white font-mono tabular-nums truncate">
                       {room.cardPrice.toLocaleString('fa-IR')}{' '}
-                      <span className="text-[9px] text-amber-300/80 font-sans">تومان</span>
+                      <span className="text-[9px] text-slate-300 font-sans">تومان</span>
                     </div>
                   </div>
                 </div>
@@ -142,7 +139,7 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
                     {isPlaying ? (
                       <span className="text-amber-300 font-bold">در حال بازی</span>
                     ) : (
-                      <span>شروع: {room.countdown.toLocaleString('fa-IR')}ث</span>
+                      <span>شروع: {(room.countdown ?? 0).toLocaleString('fa-IR')}ث</span>
                     )}
                   </span>
                   <span>·</span>
@@ -155,15 +152,13 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
 
               {/* Left Column (in RTL): Capsule badge + 3D Green "ورود" Button */}
               <div className="flex flex-col items-end gap-2 shrink-0">
-                <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono tabular-nums">
+                <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-200 border border-slate-600/70 font-mono tabular-nums">
                   {soldCards.toLocaleString('fa-IR')} / {room.maxCards.toLocaleString('fa-IR')} کارت
                 </span>
 
                 <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectRoom(room.id);
-                  }}
+                  type="button"
+                  onClick={() => onSelectRoom(room.id)}
                   className="min-h-[44px] px-5 sm:px-6 rounded-xl btn-3d-green text-white font-black text-xs sm:text-sm active:scale-95 shadow-md"
                 >
                   ورود
@@ -172,6 +167,15 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
             </div>
           );
         })}
+        {regularRooms.length === 0 && !goldRoom && (
+          <div className="md:col-span-2 card-3d rounded-2xl p-6 text-center">
+            <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-slate-800 text-teal-200 flex items-center justify-center">
+              <Clock className="w-6 h-6" />
+            </div>
+            <h2 className="text-sm font-bold text-white">فعلاً اتاق بازی فعالی وجود ندارد</h2>
+            <p className="mt-1 text-xs text-slate-400">لطفاً کمی بعد دوباره بررسی کنید.</p>
+          </div>
+        )}
       </div>
     </div>
   );

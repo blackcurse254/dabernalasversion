@@ -335,7 +335,7 @@ export default function App() {
   // 1. Initial Authentication Loading State
   if (isLoadingAuth) {
     return (
-      <div className="min-h-dvh bg-[#030406] flex flex-col items-center justify-center p-4 font-['Vazirmatn',sans-serif]">
+      <div className="min-h-dvh bg-[#07111c] flex flex-col items-center justify-center p-4 font-['Vazirmatn',sans-serif]">
         <div className="relative">
           <div className="w-20 h-20 rounded-3xl ball-3d border-2 border-amber-300 shadow-[0_0_40px_rgba(245,158,11,0.6)] flex items-center justify-center text-slate-950 font-black text-3xl animate-bounce">
             🎲
@@ -373,7 +373,7 @@ export default function App() {
   // 4. Maintenance mode screen
   if (siteSettings.maintenanceMode && !isAdminMode) {
     return (
-      <div className="min-h-dvh bg-[#030406] text-slate-100 flex flex-col items-center justify-center p-4 font-['Vazirmatn',sans-serif] text-center">
+      <div className="min-h-dvh bg-[#07111c] text-slate-100 flex flex-col items-center justify-center p-4 font-['Vazirmatn',sans-serif] text-center">
         <div className="max-w-md w-full card-3d rounded-3xl p-7 border-2 border-amber-500/40 shadow-2xl space-y-4">
           <div className="w-16 h-16 rounded-2xl ball-3d border border-amber-300 text-slate-950 text-3xl flex items-center justify-center mx-auto">
             🛠️
@@ -400,7 +400,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-dvh bg-[#030406] text-slate-100 flex flex-col font-['Vazirmatn',sans-serif]">
+    <div className="min-h-dvh bg-[#07111c] text-slate-100 flex flex-col font-['Vazirmatn',sans-serif]">
       {/* Compact Sticky Mobile/Desktop Header */}
       <Header
         user={user}
@@ -428,7 +428,7 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <main className={`flex-1 w-full pt-3 ${activeRoomId ? 'pb-8' : 'pb-20 sm:pb-24'}`}>
+      <main className={`flex-1 w-full pt-3 ${activeRoomId ? 'pb-8' : 'pb-24'}`}>
         {/* Priority 1: Inside a live game room table */}
         {activeRoomId && activeRoom ? (
           <GameRoomView
