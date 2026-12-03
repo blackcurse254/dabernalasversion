@@ -1,49 +1,46 @@
-# Hosting and production readiness
+# Render and Neon deployment preparation
 
-## Current deployment shape
+The app is a long-running Express and Socket.IO service. Render serves the built
+frontend, REST API, and realtime socket from one origin; Neon PostgreSQL stores the
+application snapshot. `render.yaml` is a Blueprint configuration only: it does not
+create a service until someone explicitly applies it. Auto-deploy is disabled.
 
-The Vercel configuration builds and serves the Vite frontend as a static SPA. The
-Express/Socket.IO server remains a separate, long-running Node.js service: the game
-uses live Socket.IO events and the current server owns in-memory game state. Vercel
-static hosting is not a replacement for that persistent realtime process.
-The obsolete standalone OTP handlers have been removed; authentication is served by
-the Express API on the backend host.
+## Database state
 
-Set these frontend build variables in Vercel after the backend host and domain exist:
+The server stores users, admins, balances, transactions, processed deposit codes,
+site settings, room configuration and tickets, draw history, remaining number bags,
+and room chat messages in the `application_state` JSONB row. The schema is in
+`database/migrations/001_initial_schema.sql`; the server also creates this table
+on first startup. REST mutations are persisted before their successful response,
+ticket purchases are persisted before clients are notified, chat is persisted
+before broadcast, game draws are snapshotted, and a final snapshot is attempted on
+shutdown.
 
-- `VITE_API_BASE_URL`: the backend origin plus `/api`, for example
-  `https://api.example.com/api`.
-- `VITE_SOCKET_URL`: the backend origin, for example `https://api.example.com`.
+This is a single-writer snapshot store, not a horizontally scalable database model.
+Keep exactly one Render instance as configured. Do not enable multiple instances or
+background deployments that overlap. Concurrent wallet/game operations are not
+transactionally isolated across multiple app instances; a normalized schema and
+transactional state layer are required before scaling out. OTP challenges and active
+sessions are intentionally process-local and must be requested again after restart.
 
-Configure these backend variables on the Node.js host:
+## Manual setup when ready
 
-- `NODE_ENV=production`
-- `PORT`: the port supplied by the host.
-- `OTP_SECRET`: a stable, randomly generated secret of at least 32 bytes. Production
-  startup fails if it is missing so login tokens remain verifiable across restarts.
-- `AMOOT_TOKEN`: required for production SMS sign-in. OTP endpoints return `503`
-  instead of exposing test codes when this is missing.
-- `CORS_ALLOWED_ORIGINS`: comma-separated exact HTTPS origins for the frontend domain.
-- `DATABASE_URL`: Neon PostgreSQL connection string with TLS enabled.
-- `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `ADMIN_PHONE`: optional initial admin setup.
+1. Create a Neon PostgreSQL database and keep its TLS-enabled connection string
+   private. The app creates `application_state` at startup; alternatively run
+   `database/migrations/001_initial_schema.sql` in the Neon SQL editor first.
+2. Apply `render.yaml` as a Blueprint only after choosing the Render account, region,
+   and billing plan. Keep one instance and auto-deploy disabled until launch.
+3. Configure `DATABASE_URL`, a random `OTP_SECRET` of at least 32 bytes, the live
+   `AMOOT_TOKEN`, and `CORS_ALLOWED_ORIGINS` in Render's secret environment. The
+   app requires `DATABASE_URL` and `OTP_SECRET` in production.
+4. Choose the production domain and add its exact HTTPS origin to
+   `CORS_ALLOWED_ORIGINS`. No frontend API/socket override is needed when the app
+   is served from one origin.
+5. Build and verify `/api/health`, OTP delivery, account creation, balances,
+   deposits/withdrawals, realtime rooms, reconnect behavior, and backups before
+   accepting real users or payments.
 
-Run `database/migrations/001_initial_schema.sql` against the new Neon database before
-connecting it. This migration is the initial schema foundation; **the current
-`server.ts` still stores users, rooms, balances, OTP challenges, and transactions in
-process memory and does not yet read or write this schema**. Do not use this build for
-real accounts, balances, or payments until the server data layer is migrated to
-PostgreSQL and transaction/concurrency behavior is verified.
-
-## Still required before launch
-
-1. Choose and provision the persistent Node.js backend host; configure its secrets.
-2. Connect `server.ts` domain/state operations to PostgreSQL and test concurrent game,
-   wallet, and transaction updates.
-3. Configure the Vercel project and set the frontend API/socket URLs.
-4. Provide the final domain, attach it to Vercel, and add its exact origin to
-   `CORS_ALLOWED_ORIGINS`.
-5. Configure and verify the live SMS provider and payment gateways before accepting
-   users or deposits.
-
-No hosting project, database, domain, DNS record, or production secret is created by
-this repository setup.
+No hosting service, database, domain, DNS record, credential, or production secret
+has been created or configured. The final domain, Render account/region, Neon
+connection string, SMS credentials, and live payment provider remain to be supplied
+before deployment.
