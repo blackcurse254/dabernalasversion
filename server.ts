@@ -8,8 +8,10 @@ import http from 'http';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { readdir, readFile } from 'fs/promises';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import dotenv from 'dotenv';
+import { Pool } from 'pg';
 
 dotenv.config();
 
@@ -18,6 +20,14 @@ const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
 const SESSION_SECRET = process.env.OTP_SECRET || (isProduction ? '' : crypto.randomBytes(32).toString('hex'));
+const database = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 5,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+    })
+  : null;
 const allowedOrigins = new Set(
   (process.env.CORS_ALLOWED_ORIGINS || '')
     .split(',')
@@ -27,6 +37,9 @@ const allowedOrigins = new Set(
 
 if (isProduction && !SESSION_SECRET) {
   throw new Error('OTP_SECRET must be configured before starting in production.');
+}
+if (isProduction && !database) {
+  throw new Error('DATABASE_URL must be configured before starting in production.');
 }
 
 function normalizeDigits(val: unknown): string {
@@ -132,6 +145,32 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && database) {
+    const originalEnd = res.end.bind(res);
+    let ending = false;
+    res.end = ((...args: Parameters<typeof res.end>) => {
+      if (ending) return res;
+      ending = true;
+      scheduleStatePersistence();
+      void flushPersistentState()
+        .then(() => originalEnd(...args))
+        .catch((error: unknown) => {
+          console.error('Failed to persist an API mutation to PostgreSQL:', error);
+          if (!res.headersSent) {
+            res.statusCode = 503;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.removeHeader('Content-Length');
+            return originalEnd(JSON.stringify({ error: 'ذخیره اطلاعات در پایگاه داده انجام نشد. دوباره تلاش کنید.' }));
+          }
+          return originalEnd(...args);
+        });
+      return res;
+    }) as typeof res.end;
+  }
+  next();
+});
+
 const httpServer = http.createServer(app);
 const io = new SocketIOServer(httpServer, {
   cors: {
@@ -141,6 +180,22 @@ const io = new SocketIOServer(httpServer, {
     },
     methods: ['GET', 'POST'],
   },
+});
+
+app.get('/api/health', async (_req: Request, res: Response) => {
+  if (!database) {
+    return res
+      .status(isProduction ? 503 : 200)
+      .json({ status: isProduction ? 'unhealthy' : 'degraded', database: 'not_configured' });
+  }
+
+  try {
+    await database.query('SELECT 1');
+    return res.json({ status: 'ok', database: 'connected' });
+  } catch (error) {
+    console.error('PostgreSQL health check failed:', error);
+    return res.status(503).json({ status: 'unhealthy', database: 'unavailable' });
+  }
 });
 
 // ==========================================
@@ -515,6 +570,158 @@ function createShuffledBag(): number[] {
 // Room game interval management
 const roomBags: Map<string, number[]> = new Map();
 
+interface PersistentState {
+  version: 1;
+  users: User[];
+  transactions: Transaction[];
+  admins: AdminAccountRecord[];
+  rooms: GameRoom[];
+  roomBags: Record<string, number[]>;
+  processedDepositCodes: string[];
+  siteSettings: SiteSettings;
+  roomChats: Record<string, RoomChatMessage[]>;
+}
+
+let stateRevision = 0;
+let persistedRevision = 0;
+let stateWriteTimer: NodeJS.Timeout | undefined;
+let stateWriteQueue: Promise<void> = Promise.resolve();
+
+function createPersistentState(): PersistentState {
+  return {
+    version: 1,
+    users: Array.from(users.values()),
+    transactions,
+    admins: Array.from(admins.values()),
+    rooms: Array.from(rooms.values()).map((room) => ({ ...room, connectedPlayers: [] })),
+    roomBags: Object.fromEntries(roomBags),
+    processedDepositCodes: Array.from(processedDepositCodes),
+    siteSettings,
+    roomChats: Object.fromEntries(roomChats),
+  };
+}
+
+function scheduleStatePersistence() {
+  if (!database) return;
+  stateRevision++;
+  if (stateWriteTimer) return;
+
+  stateWriteTimer = setTimeout(() => {
+    stateWriteTimer = undefined;
+    void flushPersistentState().catch((error: unknown) => {
+      console.error('Failed to persist application state to PostgreSQL:', error);
+      if (!stateWriteTimer) {
+        stateWriteTimer = setTimeout(() => {
+          stateWriteTimer = undefined;
+          scheduleStatePersistence();
+        }, 1000);
+        stateWriteTimer.unref();
+      }
+    });
+  }, 150);
+  stateWriteTimer.unref();
+}
+
+async function flushPersistentState() {
+  if (!database) return;
+  if (stateWriteTimer) {
+    clearTimeout(stateWriteTimer);
+    stateWriteTimer = undefined;
+  }
+
+  const db = database;
+  stateWriteQueue = stateWriteQueue.catch(() => undefined).then(async () => {
+    while (persistedRevision < stateRevision) {
+      const revision = stateRevision;
+      const state = JSON.stringify(createPersistentState());
+      await db.query(
+        `INSERT INTO application_state (id, state, updated_at)
+         VALUES (1, $1::jsonb, now())
+         ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at`,
+        [state]
+      );
+      persistedRevision = revision;
+    }
+  });
+  await stateWriteQueue;
+}
+
+async function loadPersistentState() {
+  if (!database) return;
+
+  const result = await database.query<{ state: PersistentState }>(
+    'SELECT state FROM application_state WHERE id = 1'
+  );
+  if (result.rows.length === 0) {
+    stateRevision = 1;
+    await flushPersistentState();
+    return;
+  }
+
+  const state = result.rows[0].state;
+  if (
+    state?.version !== 1 ||
+    !Array.isArray(state.users) ||
+    !Array.isArray(state.transactions) ||
+    !Array.isArray(state.admins) ||
+    !Array.isArray(state.rooms)
+  ) {
+    throw new Error('The saved application state has an unsupported or invalid format.');
+  }
+
+  users.clear();
+  for (const user of state.users) users.set(user.id, user);
+  transactions.splice(0, transactions.length, ...state.transactions);
+  admins.clear();
+  for (const admin of state.admins) admins.set(admin.id, admin);
+  rooms.clear();
+  for (const room of state.rooms) {
+    rooms.set(room.id, { ...room, connectedPlayers: [] });
+  }
+  roomBags.clear();
+  for (const [roomId, bag] of Object.entries(state.roomBags || {})) roomBags.set(roomId, bag);
+  processedDepositCodes.clear();
+  for (const code of state.processedDepositCodes || []) processedDepositCodes.add(code);
+  Object.assign(siteSettings, state.siteSettings || {});
+  roomChats.clear();
+  for (const [roomId, messages] of Object.entries(state.roomChats || {})) roomChats.set(roomId, messages);
+  stateRevision = 1;
+  persistedRevision = 1;
+}
+
+async function runDatabaseMigrations() {
+  if (!database) return;
+
+  await database.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name text PRIMARY KEY,
+      applied_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+  const migrationFiles = (await readdir(path.join(__dirname, 'database', 'migrations')))
+    .filter((name) => /^\d+_.+\.sql$/.test(name))
+    .sort();
+
+  for (const name of migrationFiles) {
+    const client = await database.connect();
+    try {
+      await client.query('BEGIN');
+      const applied = await client.query('SELECT 1 FROM schema_migrations WHERE name = $1', [name]);
+      if (applied.rowCount === 0) {
+        const sql = await readFile(path.join(__dirname, 'database', 'migrations', name), 'utf8');
+        await client.query(sql);
+        await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [name]);
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw new Error(`Database migration ${name} failed.`, { cause: error });
+    } finally {
+      client.release();
+    }
+  }
+}
+
 function startGameForRoom(roomId: string) {
   const room = rooms.get(roomId);
   if (!room || room.status === 'playing') return;
@@ -600,47 +807,51 @@ function drawNextBallForRoom(roomId: string): boolean {
 }
 
 // Global 1-second game tick
-setInterval(() => {
-  rooms.forEach((room, roomId) => {
-    if (room.isPaused || room.isEnabled === false) return;
+function startGameEngine() {
+  setInterval(() => {
+    rooms.forEach((room, roomId) => {
+      if (room.isPaused || room.isEnabled === false) return;
 
-    if (room.status === 'waiting') {
-      const totalCards = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
+      if (room.status === 'waiting') {
+        const totalCards = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
 
-      // Rule: Start game when 30 cards are full OR when countdown reaches 0 WITH at least 1 card sold
-      if ((totalCards >= room.maxCards || room.countdown <= 0) && totalCards > 0 && room.tickets.length > 0) {
-        startGameForRoom(roomId);
-      } else if (room.countdown <= 0) {
-        // Keep waiting and restart timer if no cards have been bought yet
-        room.countdown = 180;
-        io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
-        io.emit('lobby:rooms_update', Array.from(rooms.values()));
-      } else {
-        room.countdown--;
-        io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
-      }
-    } else if (room.status === 'playing') {
-      const bag = roomBags.get(roomId);
-      if (bag && bag.length > 0) {
-        room.countdown = (room.countdown || 0) + 1;
-        if (room.countdown % 3 === 0) {
-          drawNextBallForRoom(roomId);
+        if ((totalCards >= room.maxCards || room.countdown <= 0) && totalCards > 0 && room.tickets.length > 0) {
+          startGameForRoom(roomId);
+        } else if (room.countdown <= 0) {
+          room.countdown = 180;
+          io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
+          io.emit('lobby:rooms_update', Array.from(rooms.values()));
+        } else {
+          room.countdown--;
+          io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
         }
-      } else {
-        room.status = 'ended';
-        room.countdown = 12;
-        io.to(roomId).emit('room:game_ended', { roomId, winners: room.winners });
-        io.emit('lobby:rooms_update', Array.from(rooms.values()));
+      } else if (room.status === 'playing') {
+        const bag = roomBags.get(roomId);
+        if (bag && bag.length > 0) {
+          room.countdown = (room.countdown || 0) + 1;
+          if (room.countdown % 3 === 0) {
+            drawNextBallForRoom(roomId);
+          }
+        } else {
+          room.status = 'ended';
+          room.countdown = 12;
+          io.to(roomId).emit('room:game_ended', { roomId, winners: room.winners });
+          io.emit('lobby:rooms_update', Array.from(rooms.values()));
+        }
+      } else if (room.status === 'ended') {
+        if (room.countdown > 0) {
+          room.countdown--;
+        } else {
+          resetRoomToWaiting(roomId);
+        }
       }
-    } else if (room.status === 'ended') {
-      if (room.countdown > 0) {
-        room.countdown--;
-      } else {
-        resetRoomToWaiting(roomId);
-      }
-    }
-  });
-}, 1000);
+    });
+  }, 1000).unref();
+
+  if (database) {
+    setInterval(scheduleStatePersistence, 10000).unref();
+  }
+}
 
 function checkTicketWins(room: GameRoom, drawnNum: number) {
   const drawnSet = new Set(room.drawnNumbers);
@@ -1842,6 +2053,9 @@ function removeSocketPlayerFromRoom(socket: Socket, roomId: string, userId: stri
 
 io.on('connection', (socket: Socket) => {
   socket.data.joinedRooms = new Set<string>();
+  socket.onAny(() => {
+    setImmediate(scheduleStatePersistence);
+  });
 
   // Join lobby
   socket.on('join:lobby', () => {
@@ -2071,6 +2285,10 @@ io.on('connection', (socket: Socket) => {
 // ==========================================
 
 async function startServer() {
+  await runDatabaseMigrations();
+  await loadPersistentState();
+  startGameEngine();
+
   if (!isProduction) {
     const { createServer } = await import('vite');
     const vite = await createServer({
@@ -2090,9 +2308,28 @@ async function startServer() {
   });
 }
 
+async function shutdown() {
+  httpServer.close(async (error) => {
+    if (error) {
+      console.error('Failed to close the HTTP server cleanly:', error);
+      process.exitCode = 1;
+    }
+
+    try {
+      await flushPersistentState();
+      await database?.end();
+    } catch (persistError) {
+      console.error('Failed to flush application state during shutdown:', persistError);
+      process.exitCode = 1;
+    }
+  });
+}
+
 export { app };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown());
   startServer().catch((err) => {
     console.error('Failed to start server:', err);
     process.exitCode = 1;

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: dabernalasversion
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OTP_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://dabernalasversion.onrender.com
+      - key: AMOOT_TOKEN
+        sync: false

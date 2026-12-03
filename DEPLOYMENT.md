@@ -1,49 +1,38 @@
 # Hosting and production readiness
 
-## Current deployment shape
+## Deployment configuration
 
-The Vercel configuration builds and serves the Vite frontend as a static SPA. The
-Express/Socket.IO server remains a separate, long-running Node.js service: the game
-uses live Socket.IO events and the current server owns in-memory game state. Vercel
-static hosting is not a replacement for that persistent realtime process.
-The obsolete standalone OTP handlers have been removed; authentication is served by
-the Express API on the backend host.
+`render.yaml` configures one persistent Node.js web service. It builds the Vite SPA,
+serves the frontend and Express API on the same origin, supports Socket.IO, runs
+database migrations at startup, and exposes `/api/health`. Keep the service at one
+instance: live room state and game timers are coordinated in one process. Do not
+scale it horizontally without first moving realtime state and coordination into a
+shared service. The Render blueprint selects its paid Starter plan for an always-on
+process; no service is created by this repository change.
 
-Set these frontend build variables in Vercel after the backend host and domain exist:
-
-- `VITE_API_BASE_URL`: the backend origin plus `/api`, for example
-  `https://api.example.com/api`.
-- `VITE_SOCKET_URL`: the backend origin, for example `https://api.example.com`.
-
-Configure these backend variables on the Node.js host:
+Set these variables in the Render dashboard:
 
 - `NODE_ENV=production`
-- `PORT`: the port supplied by the host.
-- `OTP_SECRET`: a stable, randomly generated secret of at least 32 bytes. Production
-  startup fails if it is missing so login tokens remain verifiable across restarts.
-- `AMOOT_TOKEN`: required for production SMS sign-in. OTP endpoints return `503`
-  instead of exposing test codes when this is missing.
-- `CORS_ALLOWED_ORIGINS`: comma-separated exact HTTPS origins for the frontend domain.
-- `DATABASE_URL`: Neon PostgreSQL connection string with TLS enabled.
-- `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `ADMIN_PHONE`: optional initial admin setup.
+- `OTP_SECRET`: Render generates a stable secret automatically.
+- `DATABASE_URL`: the TLS-enabled connection string from the new PostgreSQL provider.
+- `AMOOT_TOKEN`: required for real SMS sign-in; without it production login returns
+  `503`. Store it in the host's secret settings, never in the repository.
+- `CORS_ALLOWED_ORIGINS`: the exact frontend origin(s), comma-separated. The included
+  Render hostname is a temporary default; replace it if the frontend uses another
+  domain.
+- `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `ADMIN_PHONE`: optional initial admin seed.
+- `PORT`: supplied by the host; do not override it.
 
-Run `database/migrations/001_initial_schema.sql` against the new Neon database before
-connecting it. This migration is the initial schema foundation; **the current
-`server.ts` still stores users, rooms, balances, OTP challenges, and transactions in
-process memory and does not yet read or write this schema**. Do not use this build for
-real accounts, balances, or payments until the server data layer is migrated to
-PostgreSQL and transaction/concurrency behavior is verified.
+On startup, the server applies the ordered SQL migrations in `database/migrations/`.
+Current application records are stored and restored from a single PostgreSQL JSONB
+snapshot in `application_state`; the other relational tables in the initial schema
+are groundwork and are not yet individual repositories. REST mutations wait for the
+snapshot write to succeed; realtime state is checkpointed after events and every ten
+seconds. The game loop is single-process and is not safe for multiple app instances.
+This is persistence readiness, not a payment-provider integration: deposit verification
+must not be treated as proof of a real bank payment.
 
-## Still required before launch
-
-1. Choose and provision the persistent Node.js backend host; configure its secrets.
-2. Connect `server.ts` domain/state operations to PostgreSQL and test concurrent game,
-   wallet, and transaction updates.
-3. Configure the Vercel project and set the frontend API/socket URLs.
-4. Provide the final domain, attach it to Vercel, and add its exact origin to
-   `CORS_ALLOWED_ORIGINS`.
-5. Configure and verify the live SMS provider and payment gateways before accepting
-   users or deposits.
-
-No hosting project, database, domain, DNS record, or production secret is created by
-this repository setup.
+This repository only provides deployment configuration. No hosting service, database,
+domain, DNS record, or production credential is created here. The real database URL,
+SMS credentials, and final customer domain still need to be supplied securely before
+production login and custom-domain launch.
