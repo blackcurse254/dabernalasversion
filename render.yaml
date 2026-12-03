@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: dabernalasversion
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: false
+    scaling:
+      minInstances: 1
+      maxInstances: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: OTP_SECRET
+        sync: false
+      - key: AMOOT_TOKEN
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false

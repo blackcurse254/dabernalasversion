@@ -10,6 +10,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import dotenv from 'dotenv';
+import { createNeonStateStore, createStatePersistence, PersistedState } from './src/server/persistence';
 
 dotenv.config();
 
@@ -18,6 +19,7 @@ const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
 const SESSION_SECRET = process.env.OTP_SECRET || (isProduction ? '' : crypto.randomBytes(32).toString('hex'));
+const databaseUrl = process.env.DATABASE_URL;
 const allowedOrigins = new Set(
   (process.env.CORS_ALLOWED_ORIGINS || '')
     .split(',')
@@ -27,6 +29,9 @@ const allowedOrigins = new Set(
 
 if (isProduction && !SESSION_SECRET) {
   throw new Error('OTP_SECRET must be configured before starting in production.');
+}
+if (isProduction && !databaseUrl) {
+  throw new Error('DATABASE_URL must be configured before starting in production.');
 }
 
 function normalizeDigits(val: unknown): string {
@@ -108,6 +113,31 @@ function verifyAdminToken(token: string): string | null {
 
 const app = express();
 app.use(express.json());
+app.use((req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    next();
+    return;
+  }
+
+  const sendJson = res.json.bind(res);
+  let responseHandled = false;
+  res.json = (body: unknown) => {
+    if (responseHandled || res.statusCode < 200 || res.statusCode >= 300) {
+      return sendJson(body);
+    }
+
+    responseHandled = true;
+    void persistState()
+      .then(() => sendJson(body))
+      .catch((error: unknown) => {
+        console.error('Failed to persist state before responding to a write request:', error);
+        res.status(503);
+        sendJson({ error: 'در حال حاضر ذخیره اطلاعات ممکن نیست. لطفاً دوباره تلاش کنید.' });
+      });
+    return res;
+  };
+  next();
+});
 
 // Same-origin / explicit host CORS (avoid wildcard * on authenticated routes)
 app.use((req, res, next) => {
@@ -514,6 +544,84 @@ function createShuffledBag(): number[] {
 
 // Room game interval management
 const roomBags: Map<string, number[]> = new Map();
+const persistence = databaseUrl
+  ? createStatePersistence(createNeonStateStore(databaseUrl))
+  : null;
+
+function createStateSnapshot(): PersistedState {
+  return {
+    schemaVersion: 1,
+    users: Array.from(users.values()),
+    transactions,
+    admins: Array.from(admins.values()),
+    processedDepositCodes: Array.from(processedDepositCodes),
+    roomChats: Array.from(roomChats.entries()),
+    siteSettings,
+    rooms: Array.from(rooms.values()).map(({ connectedPlayers: _connectedPlayers, ...room }) => room),
+    roomBags: Array.from(roomBags.entries()),
+  };
+}
+
+function isPersistedState(value: unknown): value is PersistedState {
+  if (!value || typeof value !== 'object') return false;
+  const state = value as Record<string, unknown>;
+  return state.schemaVersion === 1
+    && ['users', 'transactions', 'admins', 'processedDepositCodes', 'roomChats', 'rooms', 'roomBags']
+    .every((key) => Array.isArray(state[key]))
+    && Boolean(state.siteSettings && typeof state.siteSettings === 'object' && !Array.isArray(state.siteSettings));
+}
+
+function restoreState(state: PersistedState) {
+  const connectedPlayersByRoom = new Map(
+    Array.from(rooms, ([roomId, room]) => [roomId, room.connectedPlayers] as const)
+  );
+  users.clear();
+  for (const user of state.users as User[]) users.set(user.id, user);
+  transactions.splice(0, transactions.length, ...(state.transactions as Transaction[]));
+  admins.clear();
+  for (const admin of state.admins as AdminAccountRecord[]) admins.set(admin.id, admin);
+  processedDepositCodes.clear();
+  for (const code of state.processedDepositCodes) processedDepositCodes.add(code);
+  roomChats.clear();
+  for (const [roomId, messages] of state.roomChats as [string, RoomChatMessage[]][]) {
+    roomChats.set(roomId, messages);
+  }
+  Object.assign(siteSettings, state.siteSettings);
+  rooms.clear();
+  for (const room of state.rooms as GameRoom[]) {
+    rooms.set(room.id, { ...room, connectedPlayers: connectedPlayersByRoom.get(room.id) ?? [] });
+  }
+  roomBags.clear();
+  for (const [roomId, bag] of state.roomBags) roomBags.set(roomId, bag);
+}
+
+async function restorePersistedState() {
+  if (!persistence) return;
+  const state = await persistence.load();
+  if (state) {
+    if (!isPersistedState(state)) {
+      throw new Error('The saved application state has an invalid or unsupported format.');
+    }
+    restoreState(state);
+    console.log('Restored application state from PostgreSQL.');
+  } else {
+    await persistence.save(createStateSnapshot());
+  }
+}
+
+function persistState() {
+  return persistence ? persistence.save(createStateSnapshot()) : Promise.resolve();
+}
+
+app.get('/api/health', async (_req, res) => {
+  try {
+    await persistence?.ping();
+    res.json({ status: 'ok' });
+  } catch (error) {
+    console.error('Application health check failed:', error);
+    res.status(503).json({ status: 'unavailable' });
+  }
+});
 
 function startGameForRoom(roomId: string) {
   const room = rooms.get(roomId);
@@ -596,6 +704,9 @@ function drawNextBallForRoom(roomId: string): boolean {
   } else {
     io.to(roomId).emit('room:state', room);
   }
+  void persistState().catch((error: unknown) => {
+    console.error('Failed to persist game draw:', error);
+  });
   return true;
 }
 
@@ -1913,7 +2024,7 @@ io.on('connection', (socket: Socket) => {
   });
 
   // Buy Ticket
-  socket.on('buy:ticket', ({ roomId, userId, count }: { roomId: string; userId: string; count?: number }) => {
+  socket.on('buy:ticket', async ({ roomId, userId, count }: { roomId: string; userId: string; count?: number }) => {
     if (siteSettings.maintenanceMode) {
       socket.emit('error:message', { message: siteSettings.maintenanceMessage });
       return;
@@ -1965,6 +2076,8 @@ io.on('connection', (socket: Socket) => {
       return;
     }
 
+    const previousState = createStateSnapshot();
+
     // Deduct cost
     user.balance -= totalCost;
     user.stats.gamesPlayed += ticketsToBuy;
@@ -2014,14 +2127,24 @@ io.on('connection', (socket: Socket) => {
       });
     }
 
-    // Notify user with their new tickets and updated balance
-    socket.emit('ticket:bought', { roomId, tickets: newTickets, balance: user.balance });
-
     // Check if 30 cards capacity reached
     const totalCardsSold = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
     if (totalCardsSold >= room.maxCards) {
       startGameForRoom(roomId);
-    } else {
+    }
+
+    try {
+      await persistState();
+    } catch (error) {
+      restoreState(previousState);
+      console.error('Failed to persist ticket purchase:', error);
+      socket.emit('error:message', { message: 'خرید ذخیره نشد. لطفاً دوباره تلاش کنید.' });
+      return;
+    }
+
+    // Notify user only after the purchase and balance have been persisted.
+    socket.emit('ticket:bought', { roomId, tickets: newTickets, balance: user.balance });
+    if (totalCardsSold < room.maxCards) {
       io.to(roomId).emit('room:state', room);
       socket.emit('room:state', room);
       io.emit('lobby:rooms_update', Array.from(rooms.values()));
@@ -2029,11 +2152,17 @@ io.on('connection', (socket: Socket) => {
   });
 
   // Fast start room trigger or advance to fresh waiting round after game ends
-  socket.on('start:game_now', ({ roomId }: { roomId: string }) => {
+  socket.on('start:game_now', async ({ roomId }: { roomId: string }) => {
     const room = rooms.get(roomId);
     if (!room) return;
     if (room.status === 'ended') {
       resetRoomToWaiting(roomId);
+      try {
+        await persistState();
+      } catch (error) {
+        console.error('Failed to persist room reset:', error);
+        socket.emit('error:message', { message: 'آماده‌سازی دور جدید ذخیره نشد.' });
+      }
       return;
     }
     if (room.status === 'playing') return;
@@ -2042,10 +2171,16 @@ io.on('connection', (socket: Socket) => {
       return;
     }
     startGameForRoom(roomId);
+    try {
+      await persistState();
+    } catch (error) {
+      console.error('Failed to persist room start:', error);
+      socket.emit('error:message', { message: 'شروع بازی ذخیره نشد. لطفاً دوباره تلاش کنید.' });
+    }
   });
 
   // In-room chat
-  socket.on('chat:message', ({ roomId, userId, userName, text }: { roomId: string; userId: string; userName: string; text: string }) => {
+  socket.on('chat:message', async ({ roomId, userId, userName, text }: { roomId: string; userId: string; userName: string; text: string }) => {
     const cleanText = String(text || '').trim().slice(0, 300);
     if (!cleanText || !roomId) return;
 
@@ -2062,6 +2197,13 @@ io.on('connection', (socket: Socket) => {
     if (existingChat.length > 40) existingChat.shift();
     roomChats.set(roomId, existingChat);
 
+    try {
+      await persistState();
+    } catch (error) {
+      console.error('Failed to persist room chat message:', error);
+      socket.emit('error:message', { message: 'پیام ذخیره نشد. لطفاً دوباره تلاش کنید.' });
+      return;
+    }
     io.to(roomId).emit('chat:broadcast', msg);
   });
 });
@@ -2071,6 +2213,8 @@ io.on('connection', (socket: Socket) => {
 // ==========================================
 
 async function startServer() {
+  await restorePersistedState();
+
   if (!isProduction) {
     const { createServer } = await import('vite');
     const vite = await createServer({
@@ -2088,6 +2232,28 @@ async function startServer() {
   httpServer.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`[Deberna Land] Server & Socket.io running on port ${PORT}`);
   });
+
+  const persistInterval = setInterval(() => {
+    void persistState().catch((error: unknown) => {
+      console.error('Failed to persist periodic application state:', error);
+    });
+  }, 15_000);
+  const shutdown = () => {
+    clearInterval(persistInterval);
+    io.close(() => {
+      void persistState()
+        .catch((saveError: unknown) => {
+          console.error('Failed to persist state during shutdown:', saveError);
+          process.exitCode = 1;
+        })
+        .finally(() => persistence?.close().catch((closeError: unknown) => {
+          console.error('Failed to close PostgreSQL pool cleanly:', closeError);
+          process.exitCode = 1;
+        }));
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 export { app };
