@@ -2,6 +2,7 @@ node_modules/
 .vercel/
 build/
 dist/
+server.js
 coverage/
 .DS_Store
 *.log

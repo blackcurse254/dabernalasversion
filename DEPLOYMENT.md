@@ -8,7 +8,9 @@ an Nginx reverse proxy. PostgreSQL is the default for the pre-purchase test so t
 stack does not depend on a Neon account or any other external service. The app applies
 the ordered SQL migrations before listening, reports PostgreSQL readiness through
 `/api/health`, and shuts down gracefully so it can flush its state. Keep exactly one
-app instance: live room state and game timers are process-local.
+app instance: live room state and game timers are process-local. The build compiles the
+Node server to `server.js`, so the production image runs on Node without TypeScript
+runtime tooling.
 
 No VPS, domain, DNS record, database service, or production credential is created by
 these files. Test on a VPS before buying `dabernaland.ir`; this initial proxy is plain

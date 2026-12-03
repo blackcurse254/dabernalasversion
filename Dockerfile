@@ -15,7 +15,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY --from=build /app/server.ts ./server.ts
+COPY --from=build /app/server.js ./server.js
 COPY --from=build /app/database ./database
 COPY --from=build /app/dist ./dist
 

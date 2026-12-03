@@ -15,7 +15,9 @@ if (baseUrl) {
   const body = await rooms.json();
   assert.ok(Array.isArray(body.rooms) && body.rooms.length > 0);
 
-  const socket = await fetch(`${base}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`);
+  const socket = await fetch(`${base}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`, {
+    headers: { Origin: new URL(base).origin },
+  });
   assert.equal(socket.status, 200);
   assert.match(await socket.text(), /^0\{/);
 
@@ -55,7 +57,9 @@ if (baseUrl) {
     const body = await rooms.json();
     assert.ok(Array.isArray(body.rooms) && body.rooms.length > 0);
 
-    const socket = await fetch(`http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`);
+    const socket = await fetch(`http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling&t=${Date.now()}`, {
+      headers: { Origin: `http://127.0.0.1:${port}` },
+    });
     assert.equal(socket.status, 200);
     assert.match(await socket.text(), /^0\{/);
 
