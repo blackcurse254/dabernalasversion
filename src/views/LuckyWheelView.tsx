@@ -59,6 +59,7 @@ export const LuckyWheelView: React.FC<LuckyWheelViewProps> = ({
 
   const tickIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const spinTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const spinRequestIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -90,7 +91,10 @@ export const LuckyWheelView: React.FC<LuckyWheelViewProps> = ({
     setIsSpinning(true);
 
     try {
-      const res = await spinWheel(user.id);
+      const requestId = spinRequestIdRef.current || crypto.randomUUID();
+      spinRequestIdRef.current = requestId;
+      const res = await spinWheel(user.id, requestId);
+      spinRequestIdRef.current = null;
       const sliceDeg = 360 / SECTORS_12.length;
       const targetIndex =
         typeof res.prize?.index === 'number' &&

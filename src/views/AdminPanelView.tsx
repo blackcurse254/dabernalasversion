@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutDashboard,
   Grid,
@@ -164,6 +164,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [adjustType, setAdjustType] = useState<'credit' | 'debit'>('credit');
   const [adjustAmount, setAdjustAmount] = useState('50000');
   const [adjustNote, setAdjustNote] = useState('');
+  const adjustmentAttemptRef = useRef<{ details: string; id: string } | null>(null);
 
   // Managers state
   const [managers, setManagers] = useState<AdminAccount[]>([]);
@@ -409,9 +410,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       name: room.name,
       cardPrice: room.cardPrice,
       maxCards: room.maxCards,
-      line1Prize: room.line1Prize,
-      line2Prize: room.line2Prize,
-      tombolaPrize: room.tombolaPrize,
+      line1Prize: room.baseLine1Prize ?? room.line1Prize,
+      line2Prize: room.baseLine2Prize ?? room.line2Prize,
+      tombolaPrize: room.baseTombolaPrize ?? room.tombolaPrize,
       countdown: room.countdown,
       isEnabled: room.isEnabled !== false,
     });
@@ -482,11 +483,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     e.preventDefault();
     if (!adjustModalUser) return;
     try {
+      const amount = Number(adjustAmount);
+      const details = JSON.stringify([adjustModalUser.id, adjustType, amount, adjustNote]);
+      if (adjustmentAttemptRef.current?.details !== details) {
+        adjustmentAttemptRef.current = { details, id: crypto.randomUUID() };
+      }
       const res = await adjustUserBalance(adjustModalUser.id, {
         type: adjustType,
-        amount: Number(adjustAmount),
+        amount,
         note: adjustNote,
+        requestId: adjustmentAttemptRef.current.id,
       });
+      adjustmentAttemptRef.current = null;
       setUsersList((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
       setAllTxs((prev) => [res.transaction, ...prev]);
       setAdjustModalUser(null);
@@ -1905,7 +1913,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه خط اول</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه خط اول در ظرفیت کامل</label>
                 <input
                   type="number"
                   min={0}
@@ -1916,7 +1924,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه دبرنا پر</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه دبرنا پر در ظرفیت کامل</label>
                 <input
                   type="number"
                   min={0}
@@ -1927,6 +1935,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
             </div>
+            <p className="text-[10px] leading-relaxed text-slate-400">
+              مبالغ بالا برای فروش کامل ظرفیت هستند. با فروش هر کارت، جوایز به همان نسبت افزایش می‌یابند؛ مجموع جوایز حداکثر ۸۵٪ فروش کامل اتاق است.
+            </p>
 
             {editingRoom && (
               <label className="flex items-center justify-between p-3 rounded-xl bg-[#07090d] border border-slate-800 cursor-pointer">

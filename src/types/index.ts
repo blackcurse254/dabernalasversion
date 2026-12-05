@@ -60,10 +60,14 @@ export interface GameRoom {
   name: string;
   cardPrice: number;
   maxCards: number; // 30 cards capacity
-  line1Prize: number; // جایزه دبرنا خطی
+  line1Prize: number; // جایزه فعلی متناسب با کارت‌های فروخته‌شده
   line2Prize: number;
-  tombolaPrize: number; // جایزه دبرنا پر
+  tombolaPrize: number; // جایزه فعلی متناسب با کارت‌های فروخته‌شده
+  baseLine1Prize?: number; // جایزه در ظرفیت کامل
+  baseLine2Prize?: number;
+  baseTombolaPrize?: number; // جایزه در ظرفیت کامل
   status: 'waiting' | 'playing' | 'ended';
+  roundId?: string;
   isPaused?: boolean;
   isEnabled?: boolean;
   countdown: number; // Countdown in seconds (e.g. 172 for 02:52)
