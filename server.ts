@@ -11,7 +11,7 @@ import { fileURLToPath } from 'url';
 import { readdir, readFile } from 'fs/promises';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import dotenv from 'dotenv';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 
 dotenv.config();
 
@@ -19,8 +19,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
+const allowTestOtp = !isProduction && process.env.ENABLE_TEST_OTP === 'true';
+const allowTestPayments = !isProduction && process.env.ENABLE_TEST_PAYMENTS === 'true';
+const bootstrapSecret = process.env.ADMIN_BOOTSTRAP_SECRET;
 const SESSION_SECRET = process.env.OTP_SECRET || crypto.randomBytes(32).toString('hex');
 let database: Pool | null = null;
+let stateWriter: PoolClient | undefined;
 if (process.env.DATABASE_URL) {
   try {
     database = new Pool({
@@ -30,8 +34,7 @@ if (process.env.DATABASE_URL) {
       idleTimeoutMillis: 30000,
     });
   } catch (err) {
-    console.warn('[AI Studio] PostgreSQL Pool initialization failed — using in-memory store:', err);
-    database = null;
+    throw new Error('Failed to initialize PostgreSQL.', { cause: err });
   }
 }
 const allowedOrigins = new Set(
@@ -41,8 +44,11 @@ const allowedOrigins = new Set(
     .filter(Boolean)
 );
 
-if (isProduction && !process.env.OTP_SECRET) {
-  console.warn('[AI Studio] OTP_SECRET not set — using ephemeral session secret.');
+if (isProduction && Buffer.byteLength(process.env.OTP_SECRET || '') < 32) {
+  throw new Error('Production requires an OTP_SECRET of at least 32 bytes.');
+}
+if (allowTestPayments && database) {
+  throw new Error('Simulated payments require an in-memory store.');
 }
 if (!database) {
   console.warn('[AI Studio] DATABASE_URL not configured — running with in-memory store.');
@@ -67,10 +73,24 @@ function normalizeIranPhone(val: unknown): string {
   return digits;
 }
 
+function matchesSecret(expected: string, supplied: unknown): boolean {
+  if (typeof supplied !== 'string') return false;
+  const expectedBytes = Buffer.from(expected);
+  const suppliedBytes = Buffer.from(supplied);
+  return expectedBytes.length === suppliedBytes.length &&
+    crypto.timingSafeEqual(expectedBytes, suppliedBytes);
+}
+
+function sessionSignature(payload: string, version?: string): string {
+  const hmac = crypto.createHmac('sha256', SESSION_SECRET).update(payload);
+  if (version) hmac.update(':' + version);
+  return hmac.digest('hex');
+}
+
 function signSessionToken(userId: string): string {
   const exp = Date.now() + 7 * 24 * 60 * 60 * 1000; // 7 days
   const payload = `${userId}.${exp}`;
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  const sig = sessionSignature(payload, users.get(userId)?.sessionVersion);
   return `${payload}.${sig}`;
 }
 
@@ -81,12 +101,10 @@ function verifySessionToken(token: string): string | null {
   const exp = Number(expStr);
   if (!userId || !Number.isFinite(exp) || Date.now() > exp) return null;
 
-  const expected = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(`${userId}.${expStr}`)
-    .digest('hex');
-  if (expected.length !== sig.length) return null;
-  if (!crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig))) return null;
+  const user = users.get(userId);
+  if (!user || user.isBanned) return null;
+  const expected = sessionSignature(`${userId}.${expStr}`, user.sessionVersion);
+  if (!matchesSecret(expected, sig)) return null;
   return userId;
 }
 
@@ -105,7 +123,7 @@ function verifyPassword(password: string, storedHash: string, salt: string): boo
 function signAdminToken(adminId: string): string {
   const exp = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
   const payload = `adm.${adminId}.${exp}`;
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  const sig = sessionSignature(payload, admins.get(adminId)?.sessionVersion);
   return `${payload}.${sig}`;
 }
 
@@ -116,32 +134,38 @@ function verifyAdminToken(token: string): string | null {
   const exp = Number(expStr);
   if (!adminId || !Number.isFinite(exp) || Date.now() > exp) return null;
 
-  const expected = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(`adm.${adminId}.${expStr}`)
-    .digest('hex');
-  if (expected.length !== sig.length) return null;
-  if (!crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig))) return null;
+  const admin = admins.get(adminId);
+  if (!admin?.isActive) return null;
+  const expected = sessionSignature(`adm.${adminId}.${expStr}`, admin.sessionVersion);
+  if (!matchesSecret(expected, sig)) return null;
   return adminId;
 }
 
 const app = express();
+const proxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+if (!Number.isSafeInteger(proxyHops) || proxyHops < 0) throw new Error('Invalid TRUST_PROXY_HOPS.');
+if (proxyHops) app.set('trust proxy', proxyHops);
 app.use(express.json());
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+function allowsOrigin(origin: string, host?: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return allowedOrigins.has(parsed.origin) || parsed.host === host;
+  } catch {
+    return false;
+  }
+}
 
 // Same-origin / explicit host CORS (avoid wildcard * on authenticated routes)
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  if (origin && host) {
-    try {
-      const parsedOrigin = new URL(origin);
-      if (parsedOrigin.host === host || allowedOrigins.has(parsedOrigin.origin)) {
-        res.header('Access-Control-Allow-Origin', origin);
-        res.header('Vary', 'Origin');
-      }
-    } catch {
-      // ignore invalid origin header
-    }
+  if (origin && allowsOrigin(origin, req.headers.host)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.vary('Origin');
   }
   res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -179,12 +203,10 @@ app.use((req, res, next) => {
 
 const httpServer = http.createServer(app);
 const io = new SocketIOServer(httpServer, {
-  cors: {
-    origin: (origin, callback) => {
-      const isAllowed = !origin || !isProduction || allowedOrigins.size === 0 || allowedOrigins.has(origin);
-      callback(isAllowed ? null : new Error('Origin is not allowed.'), isAllowed);
-    },
-    methods: ['GET', 'POST'],
+  cors: { origin: true, methods: ['GET', 'POST'] },
+  allowRequest: (req, callback) => {
+    const origin = req.headers.origin;
+    callback(null, !origin || !isProduction || allowsOrigin(origin, req.headers.host));
   },
 });
 
@@ -218,6 +240,7 @@ export interface User {
   spinsLeft: number;
   createdAt: string;
   isBanned?: boolean;
+  sessionVersion?: string;
   stats: {
     gamesPlayed: number;
     wins: number;
@@ -229,7 +252,7 @@ export interface User {
 export interface Transaction {
   id: string;
   userId: string;
-  type: 'deposit' | 'withdraw' | 'card_purchase' | 'game_prize' | 'wheel_prize';
+  type: 'deposit' | 'withdraw' | 'card_purchase' | 'game_prize' | 'wheel_prize' | 'wheel_purchase';
   amount: number;
   status: 'successful' | 'pending' | 'failed';
   title: string;
@@ -237,6 +260,7 @@ export interface Transaction {
   date: string;
   trackingCode: string;
   sheba?: string;
+  sandboxExpiresAt?: number;
 }
 
 export type TicketMatrix = number[][]; // 3 rows x 9 columns. 0 represents blank cell.
@@ -278,9 +302,9 @@ export interface GameRoom {
   connectedPlayers: { id: string; name: string; avatar: string }[];
   participants: Participant[];
   winners: {
-    line1?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
-    line2?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
-    tombola?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
+    line1?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
+    line2?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
+    tombola?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
   };
 }
 
@@ -306,6 +330,7 @@ interface AdminAccountRecord {
   phone: string;
   passwordHash: string;
   passwordSalt: string;
+  sessionVersion?: string;
   isSuperAdmin: boolean;
   isActive: boolean;
   permissions: AdminPermission[];
@@ -339,11 +364,11 @@ interface RoomChatMessage {
 
 // In-Memory Database (Clean Production Ready)
 const users: Map<string, User> = new Map();
-const otpStore: Map<string, { code: string; expiresAt: number }> = new Map();
+const otpStore = new Map<string, OtpChallenge>();
 const transactions: Transaction[] = [];
-const processedDepositCodes: Set<string> = new Set();
+let legacyDepositCodes: string[] = [];
 const admins: Map<string, AdminAccountRecord> = new Map();
-const adminOtpStore: Map<string, { code: string; expiresAt: number }> = new Map();
+const adminOtpStore = new Map<string, OtpChallenge>();
 const roomChats: Map<string, RoomChatMessage[]> = new Map();
 
 const siteSettings: SiteSettings = {
@@ -366,13 +391,13 @@ const siteSettings: SiteSettings = {
 // Optional ENV-backed Super Admin seed (only when ADMIN_PASSWORD is configured in process.env)
 if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length >= 4) {
   const envUsername = normalizeDigits(process.env.ADMIN_USERNAME || 'superadmin').toLowerCase();
-  const envPhone = normalizeIranPhone(process.env.ADMIN_PHONE || '09120000000');
+  const envPhone = normalizeIranPhone(process.env.ADMIN_PHONE);
   const { hash, salt } = hashPassword(process.env.ADMIN_PASSWORD.trim());
   admins.set('admin_env_root', {
     id: 'admin_env_root',
     name: 'مدیر کل سیستم',
     username: envUsername,
-    phone: /^09\d{9}$/.test(envPhone) ? envPhone : '09120000000',
+    phone: /^09\d{9}$/.test(envPhone) ? envPhone : '',
     passwordHash: hash,
     passwordSalt: salt,
     isSuperAdmin: true,
@@ -583,7 +608,7 @@ interface PersistentState {
   admins: AdminAccountRecord[];
   rooms: GameRoom[];
   roomBags: Record<string, number[]>;
-  processedDepositCodes: string[];
+  processedDepositCodes?: string[];
   siteSettings: SiteSettings;
   roomChats: Record<string, RoomChatMessage[]>;
 }
@@ -601,7 +626,7 @@ function createPersistentState(): PersistentState {
     admins: Array.from(admins.values()),
     rooms: Array.from(rooms.values()).map((room) => ({ ...room, connectedPlayers: [] })),
     roomBags: Object.fromEntries(roomBags),
-    processedDepositCodes: Array.from(processedDepositCodes),
+    processedDepositCodes: legacyDepositCodes,
     siteSettings,
     roomChats: Object.fromEntries(roomChats),
   };
@@ -635,7 +660,8 @@ async function flushPersistentState() {
     stateWriteTimer = undefined;
   }
 
-  const db = database;
+  const db = stateWriter;
+  if (!db) throw new Error('The state writer does not hold the database lock.');
   stateWriteQueue = stateWriteQueue.catch(() => undefined).then(async () => {
     while (persistedRevision < stateRevision) {
       const revision = stateRevision;
@@ -686,8 +712,7 @@ async function loadPersistentState() {
   }
   roomBags.clear();
   for (const [roomId, bag] of Object.entries(state.roomBags || {})) roomBags.set(roomId, bag);
-  processedDepositCodes.clear();
-  for (const code of state.processedDepositCodes || []) processedDepositCodes.add(code);
+  legacyDepositCodes = state.processedDepositCodes || [];
   Object.assign(siteSettings, state.siteSettings || {});
   roomChats.clear();
   for (const [roomId, messages] of Object.entries(state.roomChats || {})) roomChats.set(roomId, messages);
@@ -735,8 +760,8 @@ function startGameForRoom(roomId: string) {
     room.status = 'waiting';
     room.isPaused = false;
     room.countdown = 180;
-    io.to(roomId).emit('room:state', room);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitRoomState(room);
+    emitLobbyRooms();
     return;
   }
 
@@ -748,8 +773,9 @@ function startGameForRoom(roomId: string) {
   room.winners = {};
   roomBags.set(roomId, createShuffledBag());
 
-  io.to(roomId).emit('room:state', room);
-  io.emit('lobby:rooms_update', Array.from(rooms.values()));
+  scheduleStatePersistence();
+  emitRoomState(room);
+  emitLobbyRooms();
 }
 
 function resetRoomToWaiting(roomId: string) {
@@ -766,8 +792,9 @@ function resetRoomToWaiting(roomId: string) {
   room.winners = {};
   roomBags.delete(roomId);
 
-  io.to(roomId).emit('room:state', room);
-  io.emit('lobby:rooms_update', Array.from(rooms.values()));
+  scheduleStatePersistence();
+  emitRoomState(room);
+  emitLobbyRooms();
 }
 
 function drawNextBallForRoom(roomId: string): boolean {
@@ -778,9 +805,9 @@ function drawNextBallForRoom(roomId: string): boolean {
   if (!bag || bag.length === 0) {
     room.status = 'ended';
     room.countdown = 12;
-    io.to(roomId).emit('room:game_ended', { roomId, winners: room.winners });
-    io.to(roomId).emit('room:state', room);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    io.to(roomId).emit('room:game_ended', { roomId, winners: publicWinners(room.winners) });
+    emitRoomState(room);
+    emitLobbyRooms();
     return false;
   }
 
@@ -794,7 +821,7 @@ function drawNextBallForRoom(roomId: string): boolean {
     roomId,
     number: nextBall,
     drawnNumbers: room.drawnNumbers,
-    winners: room.winners,
+    winners: publicWinners(room.winners),
   });
 
   if (room.winners.tombola || bag.length === 0) {
@@ -802,12 +829,12 @@ function drawNextBallForRoom(roomId: string): boolean {
     room.countdown = 12;
     io.to(roomId).emit('room:game_ended', {
       roomId,
-      winners: room.winners,
+      winners: publicWinners(room.winners),
     });
-    io.to(roomId).emit('room:state', room);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitRoomState(room);
+    emitLobbyRooms();
   } else {
-    io.to(roomId).emit('room:state', room);
+    emitRoomState(room);
   }
   return true;
 }
@@ -826,7 +853,7 @@ function startGameEngine() {
         } else if (room.countdown <= 0) {
           room.countdown = 180;
           io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
-          io.emit('lobby:rooms_update', Array.from(rooms.values()));
+          emitLobbyRooms();
         } else {
           room.countdown--;
           io.to(roomId).emit('room:countdown', { roomId, countdown: room.countdown });
@@ -841,8 +868,8 @@ function startGameEngine() {
         } else {
           room.status = 'ended';
           room.countdown = 12;
-          io.to(roomId).emit('room:game_ended', { roomId, winners: room.winners });
-          io.emit('lobby:rooms_update', Array.from(rooms.values()));
+          io.to(roomId).emit('room:game_ended', { roomId, winners: publicWinners(room.winners) });
+          emitLobbyRooms();
         }
       } else if (room.status === 'ended') {
         if (room.countdown > 0) {
@@ -929,14 +956,14 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
 
 function awardUser(userId: string, amount: number, title: string) {
   const user = users.get(userId);
-  if (!user) return;
+  if (!user || !validMoney(amount) || !validMoney(user.balance + amount)) return;
 
   user.balance += amount;
   user.stats.wins += 1;
   user.stats.totalWon += amount;
 
   const tx: Transaction = {
-    id: `tx_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    id: crypto.randomUUID(),
     userId,
     type: 'game_prize',
     amount,
@@ -948,7 +975,7 @@ function awardUser(userId: string, amount: number, title: string) {
   };
   transactions.unshift(tx);
 
-  io.emit('user:balance_updated', { userId, balance: user.balance, stats: user.stats });
+  emitBalance(user);
 }
 
 // ==========================================
@@ -967,58 +994,103 @@ function getAuthenticatedUser(req: Request): User | null {
   return users.get(userId) || null;
 }
 
-// 1. Send OTP (Test Mode when AMOOT_TOKEN is unset; live AmootSMS when configured)
-app.post('/api/auth/send-otp', async (req: Request, res: Response) => {
-  const phone = normalizeIranPhone(req.body?.phone);
-  if (!/^09\d{9}$/.test(phone)) {
-    return res.status(400).json({ error: 'شماره موبایل وارد شده معتبر نمی‌باشد. فرمت صحیح: 09xxxxxxxxx' });
-  }
+interface OtpChallenge {
+  code: string;
+  expiresAt: number;
+  attempts: number;
+}
 
-  // Generate 5-digit OTP using crypto.randomInt
-  const code = String(crypto.randomInt(10000, 100000));
-  otpStore.set(phone, {
-    code,
-    expiresAt: Date.now() + 2 * 60 * 1000, // 2 mins
-  });
-
-  if (process.env.AMOOT_TOKEN) {
-    try {
-      const smsRes = await fetch('https://portal.amootsms.com/rest/SendWithPattern', {
-        method: 'POST',
-        headers: {
-          Authorization: process.env.AMOOT_TOKEN,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          Mobile: phone,
-          PatternCodeID: '1',
-          PatternValues: code,
-        }),
-      });
-      if (!smsRes.ok) {
-        return res.status(502).json({ error: 'خطا در ارسال پیامک از سامانه پیامکی' });
-      }
-      return res.json({
-        success: true,
-        testMode: false,
-        message: 'کد تایید ۵ رقمی از طریق پیامک ارسال شد',
-        provider: 'AmootSMS',
-      });
-    } catch {
-      return res.status(502).json({ error: 'خطا در برقراری ارتباط با سرویس پیامک' });
+const authLimits = new Map<string, { hits: number; expiresAt: number }>();
+const authCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const store of [otpStore, adminOtpStore, authLimits]) {
+    for (const [key, value] of store) {
+      if (value.expiresAt <= now) store.delete(key);
     }
   }
+}, 60_000);
+authCleanup.unref();
 
-  // Test Mode (Sandbox)
-  console.log(`[SMS Test Mode] OTP ${code} for ${phone}`);
-  return res.json({
-    success: true,
-    testMode: true,
-    message: 'کد تایید ۵ رقمی در حالت تست صادر شد',
-    previewCode: code,
-    provider: 'حالت تست (Test Mode)',
-  });
-});
+function limitAuth(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  let window = authLimits.get(key);
+  if (!window || window.expiresAt <= now) {
+    window = { hits: 0, expiresAt: now + windowMs };
+    authLimits.set(key, window);
+  }
+  return ++window.hits <= max;
+}
+
+function consumeOtp(store: Map<string, OtpChallenge>, phone: string, code: string): boolean {
+  const challenge = store.get(phone);
+  if (!challenge || challenge.expiresAt <= Date.now()) {
+    store.delete(phone);
+    return false;
+  }
+  const valid = matchesSecret(challenge.code, code);
+  if (valid || --challenge.attempts === 0) store.delete(phone);
+  return valid;
+}
+
+function adminOtpAccount(phone: string) {
+  return Array.from(admins.values()).find((account) =>
+    account.isActive && account.phone === phone &&
+    (account.id !== 'admin_env_root' || normalizeIranPhone(process.env.ADMIN_PHONE) === phone)
+  );
+}
+
+async function sendOtp(req: Request, res: Response, admin = false) {
+  const phone = normalizeIranPhone(req.body?.phone);
+  if (!/^09\d{9}$/.test(phone)) {
+    return res.status(400).json({ error: 'شماره موبایل معتبر ۱۱ رقمی وارد نمایید.' });
+  }
+  if (!process.env.AMOOT_TOKEN && !allowTestOtp) {
+    return res.status(503).json({ error: 'سرویس پیامک در دسترس نیست.' });
+  }
+  const scope = admin ? 'admin' : 'user';
+  if (!limitAuth(`otp-ip:${scope}:${req.ip}`, 20, 600_000) ||
+      !limitAuth(`otp-phone:${scope}:${phone}`, 1, 60_000)) {
+    return res.status(429).json({ error: 'لطفاً برای درخواست دوباره کمی صبر کنید.' });
+  }
+
+  if (admin && !adminOtpAccount(phone)) {
+    return res.json({ success: true, message: 'در صورت فعال بودن حساب، کد ارسال می‌شود.' });
+  }
+
+  const store = admin ? adminOtpStore : otpStore;
+  const challenge = {
+    code: String(crypto.randomInt(10000, 100000)),
+    expiresAt: Date.now() + 120_000,
+    attempts: 5,
+  };
+  store.set(phone, challenge);
+
+  if (!process.env.AMOOT_TOKEN) {
+    return res.json({ success: true, testMode: true, previewCode: challenge.code });
+  }
+  try {
+    const smsRes = await fetch('https://portal.amootsms.com/rest/SendWithPattern', {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        Authorization: process.env.AMOOT_TOKEN,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        Mobile: phone,
+        PatternCodeID: '1',
+        PatternValues: challenge.code,
+      }),
+    });
+    if (!smsRes.ok) throw new Error('SMS request failed');
+    return res.json({ success: true, testMode: false, message: 'کد تایید از طریق پیامک ارسال شد.' });
+  } catch {
+    if (store.get(phone) === challenge) store.delete(phone);
+    return res.status(502).json({ error: 'خطا در برقراری ارتباط با سرویس پیامک' });
+  }
+}
+
+app.post('/api/auth/send-otp', (req, res) => void sendOtp(req, res));
 
 // 2. Verify OTP
 app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
@@ -1029,18 +1101,11 @@ app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'شماره موبایل و کد الزامی هستند' });
   }
 
-  const isTestMode = !process.env.AMOOT_TOKEN;
-  const stored = otpStore.get(phone);
-  const isFixedTestCode = isTestMode && (code === '12345' || code === '123456');
-
-  if (!isFixedTestCode) {
-    if (!stored || Date.now() > stored.expiresAt) {
-      otpStore.delete(phone);
-      return res.status(400).json({ error: 'کد تایید منقضی شده یا یافت نشد. لطفاً مجدداً درخواست دهید.' });
-    }
-    if (stored.code !== code) {
-      return res.status(400).json({ error: 'کد وارد شده صحیح نمی‌باشد' });
-    }
+  if (!limitAuth(`verify-user:${req.ip}`, 60, 60_000)) {
+    return res.sendStatus(429);
+  }
+  if (!consumeOtp(otpStore, phone, code)) {
+    return res.status(400).json({ error: 'کد تایید نامعتبر یا منقضی شده است.' });
   }
 
   // Find or create user
@@ -1078,9 +1143,6 @@ app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
   } else if (user.isBanned) {
     return res.status(403).json({ error: 'حساب کاربری شما توسط مدیریت مسدود شده است.' });
   }
-
-  // Clear OTP
-  otpStore.delete(phone);
 
   const token = signSessionToken(user.id);
 
@@ -1121,78 +1183,73 @@ app.get('/api/wallet/transactions', (req: Request, res: Response) => {
   return res.json({ transactions: userTxs });
 });
 
-// 6. Deposit Simulation
-app.post('/api/wallet/deposit', (req: Request, res: Response) => {
-  const authedUser = getAuthenticatedUser(req);
-  if (!authedUser) return res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید' });
-  if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
+// The sandbox works only with disposable, local state.
+const sandboxDeposits = new Map<string, Transaction>();
+const sandboxCleanup = setInterval(() => {
+  for (const [code, intent] of sandboxDeposits) {
+    if (intent.sandboxExpiresAt! <= Date.now()) sandboxDeposits.delete(code);
+  }
+}, 60_000);
+sandboxCleanup.unref();
 
-  const { amount, gateway } = req.body || {};
-  const numAmount = Number(amount);
-  if (!Number.isFinite(numAmount) || numAmount < siteSettings.minDeposit) {
-    return res.status(400).json({ error: `حداقل مبلغ شارژ ${siteSettings.minDeposit.toLocaleString('fa-IR')} تومان می‌باشد` });
+app.post('/api/wallet/deposit', (req, res) => {
+  const user = getAuthenticatedUser(req);
+  if (!user) return res.sendStatus(401);
+  if (!allowTestPayments) {
+    return res.status(503).json({ error: 'درگاه پرداخت در دسترس نیست.' });
   }
 
-  const trackingCode = `PAY-${Math.floor(100000 + Math.random() * 900000)}`;
-  return res.json({
-    success: true,
-    paymentUrl: `/gateway-checkout?tracking=${trackingCode}&amount=${numAmount}&gateway=${gateway || 'zibal'}`,
-    trackingCode,
+  const { amount, gateway = 'zibal' } = req.body || {};
+  const numAmount = Number(amount);
+  if (!validMoney(numAmount, siteSettings.minDeposit) || !['zibal', 'zarinpal', 'saman'].includes(gateway)) {
+    return res.status(400).json({ error: 'مبلغ یا درگاه پرداخت نامعتبر است.' });
+  }
+  if (!limitAuth(`sandbox-payment:${user.id}`, 10, 60_000)) return res.sendStatus(429);
+
+  const trackingCode = `PAY-${crypto.randomUUID()}`;
+  sandboxDeposits.set(trackingCode, {
+    id: crypto.randomUUID(),
+    userId: user.id,
+    type: 'deposit',
     amount: numAmount,
+    status: 'pending',
+    title: 'شارژ آزمایشی کیف پول',
+    description: 'آزمایش محلی درگاه',
+    date: 'هم‌اکنون',
+    trackingCode,
+    sandboxExpiresAt: Date.now() + 15 * 60_000,
   });
+  return res.json({ success: true, trackingCode, amount: numAmount });
 });
 
-// 7. Verify Deposit (Callback)
-app.post('/api/wallet/deposit/verify', (req: Request, res: Response) => {
-  const authedUser = getAuthenticatedUser(req);
-  if (!authedUser) return res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید' });
-  if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
-
-  const { amount, trackingCode, status } = req.body || {};
-  const numAmount = Number(amount);
-  if (!Number.isFinite(numAmount) || numAmount < siteSettings.minDeposit) {
-    return res.status(400).json({ error: 'مبلغ تراکنش نامعتبر است' });
+app.post('/api/wallet/deposit/verify', (req, res) => {
+  const user = getAuthenticatedUser(req);
+  if (!user) return res.sendStatus(401);
+  if (!allowTestPayments) {
+    return res.status(503).json({ error: 'درگاه پرداخت در دسترس نیست.' });
   }
 
-  const cleanCode = String(trackingCode || '').trim();
-  if (cleanCode && processedDepositCodes.has(cleanCode)) {
-    return res.status(400).json({ error: 'این کد پیگیری قبلاً ثبت و پردازش شده است.' });
+  const { trackingCode, status } = req.body || {};
+  const intent = sandboxDeposits.get(trackingCode);
+  if (!intent || intent.userId !== user.id || intent.sandboxExpiresAt! <= Date.now()) {
+    return res.status(404).json({ error: 'درخواست پرداخت معتبر یافت نشد.' });
   }
-  if (cleanCode) processedDepositCodes.add(cleanCode);
-
-  if (status === 'successful') {
-    authedUser.balance += numAmount;
-    const tx: Transaction = {
-      id: `tx_${Date.now()}`,
-      userId: authedUser.id,
-      type: 'deposit',
-      amount: numAmount,
-      status: 'successful',
-      title: 'شارژ موفق کیف پول',
-      description: 'درگاه آنلاین بانکی شتاب',
-      date: 'هم‌اکنون',
-      trackingCode: cleanCode || `ZBL-${Math.floor(100000 + Math.random() * 900000)}`,
-    };
-    transactions.unshift(tx);
-
-    return res.json({ success: true, balance: authedUser.balance, transaction: tx });
-  } else {
-    const tx: Transaction = {
-      id: `tx_${Date.now()}`,
-      userId: authedUser.id,
-      type: 'deposit',
-      amount: numAmount,
-      status: 'failed',
-      title: 'تراکنش ناموفق',
-      description: 'انصراف کاربر یا خطای بانکی',
-      date: 'هم‌اکنون',
-      trackingCode: cleanCode || 'ERR-001',
-    };
-    transactions.unshift(tx);
-
-    return res.json({ success: false, error: 'پرداخت لغو شد یا با خطا مواجه گردید' });
+  if (status !== 'successful' && status !== 'failed') return res.sendStatus(400);
+  if (intent.status === 'pending') {
+    if (status === 'successful' && !validMoney(user.balance + intent.amount)) return res.sendStatus(400);
+    intent.status = status;
+    if (intent.status === 'successful') user.balance += intent.amount;
+    const { sandboxExpiresAt, ...transaction } = intent;
+    transactions.unshift(transaction);
   }
+
+  const { sandboxExpiresAt, ...transaction } = intent;
+  return res.json({ success: transaction.status === 'successful', balance: user.balance, transaction });
 });
+
+function validMoney(amount: number, min = 0): boolean {
+  return Number.isSafeInteger(amount) && amount >= min;
+}
 
 // 8. Withdraw Request
 app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
@@ -1200,12 +1257,25 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
   if (!authedUser) return res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید' });
   if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
 
-  const { amount, sheba, cardHolder } = req.body || {};
+  const { amount, sheba, cardHolder, requestId } = req.body || {};
+  if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))) {
+    return res.sendStatus(400);
+  }
+  const transactionId = requestId ? `withdraw:${authedUser.id}:${requestId}` : crypto.randomUUID();
+  const prior = requestId && transactions.find((tx) => tx.id === transactionId && tx.type === 'withdraw');
+  if (prior) {
+    return res.json({
+      success: true,
+      message: 'درخواست برداشت قبلاً ثبت شده است.',
+      balance: authedUser.balance,
+      transaction: prior,
+    });
+  }
   const numAmount = Number(amount);
-  if (!Number.isFinite(numAmount) || numAmount < siteSettings.minWithdraw) {
+  if (!validMoney(numAmount, siteSettings.minWithdraw)) {
     return res.status(400).json({ error: `حداقل مبلغ برداشت ${siteSettings.minWithdraw.toLocaleString('fa-IR')} تومان است` });
   }
-  if (authedUser.balance < numAmount) {
+  if (!validMoney(authedUser.balance - numAmount)) {
     return res.status(400).json({ error: 'موجودی کیف پول شما کافی نمی‌باشد' });
   }
   const cleanSheba = normalizeDigits(sheba).replace(/\D/g, '');
@@ -1215,13 +1285,13 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
 
   authedUser.balance -= numAmount;
   const tx: Transaction = {
-    id: `tx_${Date.now()}`,
+    id: transactionId,
     userId: authedUser.id,
     type: 'withdraw',
     amount: numAmount,
     status: 'pending',
     title: 'درخواست برداشت وجه (پایا)',
-    description: `به نام ${cardHolder || authedUser.name} - شبا: IR${cleanSheba}`,
+    description: `به نام ${typeof cardHolder === 'string' ? cardHolder.trim().slice(0, 60) || authedUser.name : authedUser.name} - شبا: IR${cleanSheba}`,
     date: 'هم‌اکنون',
     trackingCode: `WTH-${Math.floor(100000 + Math.random() * 900000)}`,
     sheba: `IR${cleanSheba}`,
@@ -1245,7 +1315,8 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'گردونه شانس موقتاً توسط مدیریت غیرفعال شده است' });
   }
   const user = authedUser;
-  const spinCost = Math.max(0, siteSettings.wheelSpinPrice);
+  const spinCost = siteSettings.wheelSpinPrice;
+  if (!validMoney(spinCost) || !validMoney(user.balance + 25000)) return res.sendStatus(409);
 
   if (user.spinsLeft <= 0 && user.balance < spinCost) {
     return res.status(400).json({ error: `شما شانس رایگان ندارید و موجودی کافی برای خرید شانس (${spinCost.toLocaleString('fa-IR')} تومان) موجود نیست` });
@@ -1255,6 +1326,17 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
     user.spinsLeft--;
   } else {
     user.balance -= spinCost;
+    if (spinCost) transactions.unshift({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      type: 'wheel_purchase',
+      amount: spinCost,
+      status: 'successful',
+      title: 'خرید شانس گردونه',
+      description: 'کسر از کیف پول',
+      date: 'هم‌اکنون',
+      trackingCode: `WHEEL-${crypto.randomUUID()}`,
+    });
   }
 
   // 12 Wheel sectors matching LuckyWheelView SECTORS_12 1-to-1
@@ -1276,7 +1358,7 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
   // Weighted random pick
   const weights = [10, 12, 10, 12, 14, 12, 10, 10, 14, 7, 5, 4];
   const totalWeight = weights.reduce((a, b) => a + b, 0);
-  let randomVal = Math.random() * totalWeight;
+  let randomVal = crypto.randomInt(totalWeight);
 
   let selectedPrize = prizePool[0];
   for (let i = 0; i < prizePool.length; i++) {
@@ -1291,7 +1373,7 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
   if (selectedPrize.type === 'cash') {
     user.balance += selectedPrize.value;
     transactions.unshift({
-      id: `tx_${Date.now()}`,
+      id: crypto.randomUUID(),
       userId: user.id,
       type: 'wheel_prize',
       amount: selectedPrize.value,
@@ -1317,7 +1399,7 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
 
 // 10. List Rooms & Public Site Settings
 app.get('/api/rooms', (req: Request, res: Response) => {
-  return res.json({ rooms: Array.from(rooms.values()) });
+  return res.json({ rooms: publicRooms() });
 });
 
 app.get('/api/site/settings', (req: Request, res: Response) => {
@@ -1349,6 +1431,14 @@ function hasAdminPermission(admin: AdminAccountRecord, perm?: AdminPermission | 
   return admin.permissions.includes(perm);
 }
 
+function canDelegate(admin: AdminAccountRecord, permissions: AdminPermission[]): boolean {
+  return admin.isSuperAdmin || permissions.every((permission) => admin.permissions.includes(permission));
+}
+
+function canManageAdmin(admin: AdminAccountRecord, target: AdminAccountRecord): boolean {
+  return admin.isSuperAdmin || (!target.isSuperAdmin && admin.id !== target.id && canDelegate(admin, target.permissions));
+}
+
 function requireAdmin(req: Request, res: Response, perm?: AdminPermission | AdminPermission[]): AdminAccountRecord | null {
   const admin = getAuthenticatedAdmin(req);
   if (!admin) {
@@ -1365,7 +1455,7 @@ function requireAdmin(req: Request, res: Response, perm?: AdminPermission | Admi
 // Check if first-run Super Admin setup is needed
 app.get('/api/admin/auth/status', (req: Request, res: Response) => {
   return res.json({
-    needsBootstrap: admins.size === 0 && !process.env.ADMIN_PASSWORD,
+    needsBootstrap: admins.size === 0 && !process.env.ADMIN_PASSWORD && Boolean(bootstrapSecret),
     envConfigured: Boolean(process.env.ADMIN_PASSWORD),
   });
 });
@@ -1374,6 +1464,11 @@ app.get('/api/admin/auth/status', (req: Request, res: Response) => {
 app.post('/api/admin/auth/bootstrap', (req: Request, res: Response) => {
   if (admins.size > 0 || process.env.ADMIN_PASSWORD) {
     return res.status(403).json({ error: 'مدیر کل قبلاً راه‌اندازی شده است. لطفاً از بخش ورود استفاده کنید.' });
+  }
+
+  if (!limitAuth(`bootstrap:${req.ip}`, 10, 600_000)) return res.sendStatus(429);
+  if (!bootstrapSecret || !matchesSecret(bootstrapSecret, req.body?.bootstrapSecret)) {
+    return res.status(403).json({ error: 'کلید راه‌اندازی مدیریت معتبر نیست.' });
   }
 
   const name = String(req.body?.name || '').trim().slice(0, 60);
@@ -1387,7 +1482,7 @@ app.post('/api/admin/auth/bootstrap', (req: Request, res: Response) => {
   if (!/^09\d{9}$/.test(phone)) {
     return res.status(400).json({ error: 'شماره موبایل معتبر ۱۱ رقمی (شروع با 09) وارد کنید.' });
   }
-  if (password.length < 6) {
+  if (password.length < 6 || password.length > 256) {
     return res.status(400).json({ error: 'رمز عبور مدیر کل باید حداقل ۶ کاراکتر باشد.' });
   }
 
@@ -1427,11 +1522,18 @@ app.post('/api/admin/auth/login-password', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'نام کاربری (یا موبایل) و رمز عبور الزامی هستند.' });
   }
 
+  if (password.length > 256) return res.sendStatus(400);
+  if (!limitAuth(`password-ip:${req.ip}`, 30, 600_000) ||
+      !limitAuth(`password-account:${phoneIdentifier.length === 11 ? phoneIdentifier : rawIdentifier}`, 10, 600_000)) {
+    return res.sendStatus(429);
+  }
+
   let matched: AdminAccountRecord | undefined;
   for (const adm of admins.values()) {
     if (
       adm.username.toLowerCase() === rawIdentifier ||
-      (phoneIdentifier && adm.phone === phoneIdentifier)
+      (phoneIdentifier && adm.phone === phoneIdentifier &&
+        (adm.id !== 'admin_env_root' || normalizeIranPhone(process.env.ADMIN_PHONE) === phoneIdentifier))
     ) {
       matched = adm;
       break;
@@ -1462,68 +1564,7 @@ app.post('/api/admin/auth/login-password', (req: Request, res: Response) => {
 });
 
 // Admin Login Method 2: Registered Admin Phone + SMS OTP
-app.post('/api/admin/auth/send-otp', async (req: Request, res: Response) => {
-  const phone = normalizeIranPhone(req.body?.phone);
-  if (!/^09\d{9}$/.test(phone)) {
-    return res.status(400).json({ error: 'شماره موبایل معتبر ۱۱ رقمی وارد نمایید.' });
-  }
-
-  let matched: AdminAccountRecord | undefined;
-  for (const adm of admins.values()) {
-    if (adm.phone === phone) {
-      matched = adm;
-      break;
-    }
-  }
-
-  if (!matched) {
-    return res.status(403).json({ error: 'این شماره موبایل به عنوان مدیر در سیستم ثبت نشده است.' });
-  }
-  if (!matched.isActive) {
-    return res.status(403).json({ error: 'حساب مدیریتی این شماره غیرفعال شده است.' });
-  }
-
-  const code = String(crypto.randomInt(10000, 100000));
-  adminOtpStore.set(phone, {
-    code,
-    expiresAt: Date.now() + 2 * 60 * 1000,
-  });
-
-  if (process.env.AMOOT_TOKEN) {
-    try {
-      const smsRes = await fetch('https://portal.amootsms.com/rest/SendWithPattern', {
-        method: 'POST',
-        headers: {
-          Authorization: process.env.AMOOT_TOKEN,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          Mobile: phone,
-          PatternCodeID: '1',
-          PatternValues: code,
-        }),
-      });
-      if (!smsRes.ok) {
-        return res.status(502).json({ error: 'خطا در ارسال پیامک تایید مدیریت' });
-      }
-      return res.json({
-        success: true,
-        testMode: false,
-        message: 'کد تایید ۵ رقمی به شماره موبایل مدیر ارسال شد.',
-      });
-    } catch {
-      return res.status(502).json({ error: 'خطا در برقراری ارتباط با سرویس پیامک' });
-    }
-  }
-
-  console.log(`[Admin SMS Test Mode] OTP ${code} for ${phone}`);
-  return res.json({
-    success: true,
-    testMode: true,
-    previewCode: code,
-    message: 'کد تایید مدیریت در حالت تست صادر شد.',
-  });
-});
+app.post('/api/admin/auth/send-otp', (req, res) => void sendOtp(req, res, true));
 
 app.post('/api/admin/auth/verify-otp', (req: Request, res: Response) => {
   const phone = normalizeIranPhone(req.body?.phone);
@@ -1533,33 +1574,12 @@ app.post('/api/admin/auth/verify-otp', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'شماره موبایل و کد تایید الزامی هستند.' });
   }
 
-  let matched: AdminAccountRecord | undefined;
-  for (const adm of admins.values()) {
-    if (adm.phone === phone) {
-      matched = adm;
-      break;
-    }
+  if (!limitAuth(`verify-admin:${req.ip}`, 30, 60_000)) return res.sendStatus(429);
+  const matched = adminOtpAccount(phone);
+  if (!consumeOtp(adminOtpStore, phone, code) || !matched) {
+    return res.status(400).json({ error: 'کد تایید نامعتبر یا منقضی شده است.' });
   }
 
-  if (!matched || !matched.isActive) {
-    return res.status(403).json({ error: 'شماره موبایل فاقد حساب مدیریتی فعال است.' });
-  }
-
-  const isTestMode = !process.env.AMOOT_TOKEN;
-  const stored = adminOtpStore.get(phone);
-  const isFixedTestCode = isTestMode && (code === '12345' || code === '123456');
-
-  if (!isFixedTestCode) {
-    if (!stored || Date.now() > stored.expiresAt) {
-      adminOtpStore.delete(phone);
-      return res.status(400).json({ error: 'کد تایید منقضی شده یا یافت نشد.' });
-    }
-    if (stored.code !== code) {
-      return res.status(400).json({ error: 'کد وارد شده صحیح نمی‌باشد.' });
-    }
-  }
-
-  adminOtpStore.delete(phone);
   matched.lastLoginAt = 'هم‌اکنون';
   const token = signAdminToken(matched.id);
   return res.json({
@@ -1590,6 +1610,7 @@ app.get('/api/admin/overview', (req: Request, res: Response) => {
     if (r.status === 'playing') activePlayingRooms++;
   });
 
+  const canViewWallet = hasAdminPermission(admin, 'manage_users_wallet');
   const pendingWithdrawals = transactions.filter((t) => t.type === 'withdraw' && t.status === 'pending').length;
   const totalTransactionsVolume = transactions
     .filter((t) => t.status === 'successful')
@@ -1602,12 +1623,12 @@ app.get('/api/admin/overview', (req: Request, res: Response) => {
       totalRooms: roomsArr.length,
       activePlayingRooms,
       totalSoldCards,
-      totalTransactionsVolume,
-      pendingWithdrawals,
+      totalTransactionsVolume: canViewWallet ? totalTransactionsVolume : 0,
+      pendingWithdrawals: canViewWallet ? pendingWithdrawals : 0,
       totalAdmins: admins.size,
     },
-    rooms: roomsArr,
-    recentTransactions: transactions.slice(0, 12),
+    rooms: roomsArr.map(publicRoom),
+    recentTransactions: canViewWallet ? transactions.slice(0, 12) : [],
   });
 });
 
@@ -1623,6 +1644,10 @@ app.post('/api/admin/rooms', (req: Request, res: Response) => {
   const line2Prize = Math.max(0, Number(req.body?.line2Prize) || 0);
   const tombolaPrize = Math.max(0, Number(req.body?.tombolaPrize) || 0);
   const countdown = Math.max(30, Math.min(600, Math.floor(Number(req.body?.countdown) || 180)));
+
+  if (!validMoney(cardPrice, 1000) || ![line1Prize, line2Prize, tombolaPrize].every((prize) => validMoney(prize))) {
+    return res.sendStatus(400);
+  }
 
   if (!name) {
     return res.status(400).json({ error: 'نام اتاق الزامی است.' });
@@ -1650,7 +1675,7 @@ app.post('/api/admin/rooms', (req: Request, res: Response) => {
   };
 
   rooms.set(roomId, newRoom);
-  io.emit('lobby:rooms_update', Array.from(rooms.values()));
+  emitLobbyRooms();
   return res.json({ success: true, room: newRoom });
 });
 
@@ -1663,15 +1688,15 @@ app.put('/api/admin/rooms/:id', (req: Request, res: Response) => {
 
   const { name, cardPrice, maxCards, line1Prize, line2Prize, tombolaPrize, isEnabled } = req.body || {};
   if (typeof name === 'string' && name.trim()) room.name = name.trim().slice(0, 60);
-  if (Number.isFinite(Number(cardPrice)) && Number(cardPrice) >= 1000) room.cardPrice = Number(cardPrice);
+  if (validMoney(Number(cardPrice), 1000)) room.cardPrice = Number(cardPrice);
   if (Number.isFinite(Number(maxCards)) && Number(maxCards) >= 5) room.maxCards = Math.min(100, Math.floor(Number(maxCards)));
-  if (Number.isFinite(Number(line1Prize)) && Number(line1Prize) >= 0) room.line1Prize = Number(line1Prize);
-  if (Number.isFinite(Number(line2Prize)) && Number(line2Prize) >= 0) room.line2Prize = Number(line2Prize);
-  if (Number.isFinite(Number(tombolaPrize)) && Number(tombolaPrize) >= 0) room.tombolaPrize = Number(tombolaPrize);
+  if (validMoney(Number(line1Prize), 0)) room.line1Prize = Number(line1Prize);
+  if (validMoney(Number(line2Prize), 0)) room.line2Prize = Number(line2Prize);
+  if (validMoney(Number(tombolaPrize), 0)) room.tombolaPrize = Number(tombolaPrize);
   if (typeof isEnabled === 'boolean') room.isEnabled = isEnabled;
 
-  io.to(room.id).emit('room:state', room);
-  io.emit('lobby:rooms_update', Array.from(rooms.values()));
+  emitRoomState(room);
+  emitLobbyRooms();
   return res.json({ success: true, room });
 });
 
@@ -1687,7 +1712,7 @@ app.delete('/api/admin/rooms/:id', (req: Request, res: Response) => {
 
   rooms.delete(room.id);
   roomBags.delete(room.id);
-  io.emit('lobby:rooms_update', Array.from(rooms.values()));
+  emitLobbyRooms();
   return res.json({ success: true });
 });
 
@@ -1706,12 +1731,12 @@ app.post('/api/admin/rooms/:id/control', (req: Request, res: Response) => {
     startGameForRoom(room.id);
   } else if (action === 'pause') {
     room.isPaused = true;
-    io.to(room.id).emit('room:state', room);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitRoomState(room);
+    emitLobbyRooms();
   } else if (action === 'resume') {
     room.isPaused = false;
-    io.to(room.id).emit('room:state', room);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitRoomState(room);
+    emitLobbyRooms();
   } else if (action === 'draw_next') {
     if (room.status !== 'playing') {
       return res.status(400).json({ error: 'قرعه‌کشی دستی فقط در حالت «در حال بازی» مجاز است.' });
@@ -1768,7 +1793,7 @@ app.post('/api/admin/managers', (req: Request, res: Response) => {
   if (!/^09\d{9}$/.test(phone)) {
     return res.status(400).json({ error: 'شماره موبایل ۱۱ رقمی معتبر وارد کنید.' });
   }
-  if (password.length < 6) {
+  if (password.length < 6 || password.length > 256) {
     return res.status(400).json({ error: 'رمز عبور باید حداقل ۶ کاراکتر باشد.' });
   }
   if (permissions.length === 0) {
@@ -1784,6 +1809,7 @@ app.post('/api/admin/managers', (req: Request, res: Response) => {
     }
   }
 
+  if (!canDelegate(admin, permissions)) return res.sendStatus(403);
   const { hash, salt } = hashPassword(password);
   const newId = `adm_${Date.now()}_${crypto.randomInt(100, 999)}`;
   const record: AdminAccountRecord = {
@@ -1810,24 +1836,20 @@ app.put('/api/admin/managers/:id', (req: Request, res: Response) => {
   const target = admins.get(req.params.id);
   if (!target) return res.status(404).json({ error: 'مدیر مورد نظر یافت نشد.' });
 
-  if (target.isSuperAdmin && !admin.isSuperAdmin) {
-    return res.status(403).json({ error: 'امکان ویرایش مدیر کل سیستم وجود ندارد.' });
-  }
-
+  if (!canManageAdmin(admin, target)) return res.sendStatus(403);
   const { name, phone, permissions, isActive, password } = req.body || {};
-  if (typeof name === 'string' && name.trim()) target.name = name.trim().slice(0, 60);
+  const updated = { ...target };
+  if (typeof name === 'string' && name.trim()) updated.name = name.trim().slice(0, 60);
 
   if (typeof phone === 'string' && phone.trim()) {
-    const cleanPhone = normalizeDigits(phone).replace(/\D/g, '');
+    const cleanPhone = normalizeIranPhone(phone);
     if (!/^09\d{9}$/.test(cleanPhone)) {
       return res.status(400).json({ error: 'شماره موبایل نامعتبر است.' });
     }
-    for (const other of admins.values()) {
-      if (other.id !== target.id && other.phone === cleanPhone) {
-        return res.status(400).json({ error: 'این شماره موبایل متعلق به مدیر دیگری است.' });
-      }
+    if (Array.from(admins.values()).some((other) => other.id !== target.id && other.phone === cleanPhone)) {
+      return res.status(400).json({ error: 'این شماره موبایل متعلق به مدیر دیگری است.' });
     }
-    target.phone = cleanPhone;
+    updated.phone = cleanPhone;
   }
 
   if (Array.isArray(permissions) && !target.isSuperAdmin) {
@@ -1837,23 +1859,29 @@ app.put('/api/admin/managers/:id', (req: Request, res: Response) => {
     if (validPerms.length === 0) {
       return res.status(400).json({ error: 'مدیر باید حداقل یک دسترسی داشته باشد.' });
     }
-    target.permissions = validPerms;
+    if (!canDelegate(admin, validPerms)) return res.sendStatus(403);
+    updated.permissions = validPerms;
   }
 
-  if (typeof isActive === 'boolean' && !target.isSuperAdmin) {
-    target.isActive = isActive;
-  }
-
+  if (typeof isActive === 'boolean' && !target.isSuperAdmin) updated.isActive = isActive;
   if (typeof password === 'string' && password.length > 0) {
-    if (password.length < 6) {
-      return res.status(400).json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' });
+    if (password.length < 6 || password.length > 256) {
+      return res.status(400).json({ error: 'رمز عبور جدید نامعتبر است.' });
     }
     const { hash, salt } = hashPassword(password);
-    target.passwordHash = hash;
-    target.passwordSalt = salt;
+    updated.passwordHash = hash;
+    updated.passwordSalt = salt;
   }
 
-  return res.json({ success: true, manager: sanitizeAdmin(target) });
+  if (updated.phone !== target.phone || updated.passwordHash !== target.passwordHash ||
+      updated.permissions !== target.permissions || updated.isActive !== target.isActive) {
+    updated.sessionVersion = crypto.randomUUID();
+    adminOtpStore.delete(target.phone);
+    adminOtpStore.delete(updated.phone);
+  }
+  admins.set(target.id, updated);
+
+  return res.json({ success: true, manager: sanitizeAdmin(updated) });
 });
 
 app.delete('/api/admin/managers/:id', (req: Request, res: Response) => {
@@ -1869,6 +1897,8 @@ app.delete('/api/admin/managers/:id', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'نمی‌توانید حساب خودتان را حذف کنید.' });
   }
 
+  if (!canManageAdmin(admin, target)) return res.sendStatus(403);
+  adminOtpStore.delete(target.phone);
   admins.delete(target.id);
   return res.json({ success: true });
 });
@@ -1892,6 +1922,8 @@ app.post('/api/admin/users/:id/toggle-ban', (req: Request, res: Response) => {
   if (!target) return res.status(404).json({ error: 'کاربر یافت نشد.' });
 
   target.isBanned = !target.isBanned;
+  target.sessionVersion = crypto.randomUUID();
+  disconnectUserSockets(target.id);
   return res.json({ success: true, user: target });
 });
 
@@ -1902,21 +1934,24 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
   const target = users.get(req.params.id);
   if (!target) return res.status(404).json({ error: 'کاربر یافت نشد.' });
 
-  const type = req.body?.type === 'debit' ? 'debit' : 'credit';
-  const amount = Math.floor(Number(req.body?.amount) || 0);
+  const type = req.body?.type;
+  if (type !== 'credit' && type !== 'debit') return res.sendStatus(400);
+  const amount = Number(req.body?.amount);
   const note = String(req.body?.note || '').trim().slice(0, 120);
 
-  if (!Number.isFinite(amount) || amount < 1000) {
+  if (!validMoney(amount, 1000)) {
     return res.status(400).json({ error: 'مبلغ باید حداقل ۱،۰۰۰ تومان باشد.' });
   }
   if (type === 'debit' && target.balance < amount) {
     return res.status(400).json({ error: 'موجودی فعلی کاربر کمتر از مبلغ کسر است.' });
   }
 
-  target.balance = type === 'credit' ? target.balance + amount : target.balance - amount;
+  const adjusted = type === 'credit' ? target.balance + amount : target.balance - amount;
+  if (!validMoney(adjusted)) return res.sendStatus(409);
+  target.balance = adjusted;
 
   const tx: Transaction = {
-    id: `tx_${Date.now()}_${crypto.randomInt(10, 99)}`,
+    id: crypto.randomUUID(),
     userId: target.id,
     type: type === 'credit' ? 'deposit' : 'withdraw',
     amount,
@@ -1928,7 +1963,7 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
   };
   transactions.unshift(tx);
 
-  io.emit('user:balance_updated', { userId: target.id, balance: target.balance, stats: target.stats });
+  emitBalance(target);
   return res.json({ success: true, user: target, transaction: tx });
 });
 
@@ -1942,22 +1977,22 @@ app.post('/api/admin/transactions/:id/resolve', (req: Request, res: Response) =>
     return res.status(400).json({ error: 'این تراکنش قبلاً تعیین وضعیت شده است.' });
   }
 
-  const decision = req.body?.decision === 'reject' ? 'reject' : 'approve';
+  const decision = req.body?.decision;
+  if (decision !== 'approve' && decision !== 'reject') return res.sendStatus(400);
+  if (tx.type !== 'withdraw') return res.sendStatus(409);
+
   if (decision === 'approve') {
     tx.status = 'successful';
     tx.description = `${tx.description} (تایید شده توسط ${admin.name})`;
   } else {
+    const targetUser = users.get(tx.userId);
+    if (!targetUser || !validMoney(tx.amount, 1) || !validMoney(targetUser.balance + tx.amount)) {
+      return res.sendStatus(409);
+    }
+    targetUser.balance += tx.amount;
     tx.status = 'failed';
     tx.description = `${tx.description} (رد و عودت وجه توسط ${admin.name})`;
-    const targetUser = users.get(tx.userId);
-    if (targetUser && tx.type === 'withdraw') {
-      targetUser.balance += tx.amount;
-      io.emit('user:balance_updated', {
-        userId: targetUser.id,
-        balance: targetUser.balance,
-        stats: targetUser.stats,
-      });
-    }
+    emitBalance(targetUser);
   }
 
   return res.json({ success: true, transaction: tx });
@@ -1993,16 +2028,16 @@ app.put('/api/admin/site/settings', (req: Request, res: Response) => {
   if (typeof body.wheelEnabled === 'boolean') {
     siteSettings.wheelEnabled = body.wheelEnabled;
   }
-  if (Number.isFinite(Number(body.wheelSpinPrice)) && Number(body.wheelSpinPrice) >= 0) {
+  if (validMoney(Number(body.wheelSpinPrice), 0)) {
     siteSettings.wheelSpinPrice = Math.floor(Number(body.wheelSpinPrice));
   }
   if (typeof body.supportTelegram === 'string' && body.supportTelegram.trim()) {
     siteSettings.supportTelegram = body.supportTelegram.trim().slice(0, 60);
   }
-  if (Number.isFinite(Number(body.minDeposit)) && Number(body.minDeposit) >= 1000) {
+  if (validMoney(Number(body.minDeposit), 1000)) {
     siteSettings.minDeposit = Math.floor(Number(body.minDeposit));
   }
-  if (Number.isFinite(Number(body.minWithdraw)) && Number(body.minWithdraw) >= 10000) {
+  if (validMoney(Number(body.minWithdraw), 10000)) {
     siteSettings.minWithdraw = Math.floor(Number(body.minWithdraw));
   }
   if (typeof body.rulesText === 'string' && body.rulesText.trim()) {
@@ -2017,11 +2052,78 @@ app.put('/api/admin/site/settings', (req: Request, res: Response) => {
 // SOCKET.IO REAL-TIME LOGIC
 // ==========================================
 
+function publicWinners(winners: GameRoom['winners']): GameRoom['winners'] {
+  const visible: GameRoom['winners'] = {};
+  for (const category of ['line1', 'line2', 'tombola'] as const) {
+    const winner = winners[category];
+    if (winner) {
+      const { ticketId, ...result } = winner;
+      visible[category] = result;
+    }
+  }
+  return visible;
+}
+
+function publicRoom(room: GameRoom): GameRoom {
+  return { ...room, tickets: [], winners: publicWinners(room.winners) };
+}
+
+function publicRooms() {
+  return Array.from(rooms.values(), publicRoom);
+}
+
+function emitLobbyRooms() {
+  io.to('lobby').emit('lobby:rooms_update', publicRooms());
+}
+
+function socketUser(socket: Socket): User | undefined {
+  const token = socket.handshake.auth.token;
+  const id = typeof token === 'string' ? verifySessionToken(token) : null;
+  return id ? users.get(id) : undefined;
+}
+
+function socketSpectator(socket: Socket, roomId: string): boolean {
+  const token = socket.data.spectateTokens?.get(roomId);
+  const id = typeof token === 'string' ? verifyAdminToken(token) : null;
+  const admin = id ? admins.get(id) : undefined;
+  return !!admin && hasAdminPermission(admin, ['live_spectate', 'manage_rooms']);
+}
+
+function sendRoomState(socket: Socket, room: GameRoom) {
+  const user = socketUser(socket);
+  socket.emit('room:state', {
+    ...publicRoom(room),
+    tickets: user ? room.tickets.filter((ticket) => ticket.userId === user.id) : [],
+  });
+  if (socketSpectator(socket, room.id)) socket.emit('admin:room_state', room);
+}
+
+function roomSockets(roomId: string) {
+  const ids = io.sockets.adapter.rooms.get(roomId) || [];
+  return Array.from(ids, (id) => io.sockets.sockets.get(id)).filter((socket): socket is Socket => !!socket);
+}
+
+function emitRoomState(room: GameRoom) {
+  for (const socket of roomSockets(room.id)) sendRoomState(socket, room);
+}
+
+function emitBalance(user: User) {
+  for (const socket of roomSockets(`account:${user.id}`)) {
+    if (socketUser(socket)?.id === user.id) {
+      socket.emit('user:balance_updated', { userId: user.id, balance: user.balance, stats: user.stats });
+    }
+  }
+}
+
+function disconnectUserSockets(userId: string) {
+  io.in(`account:${userId}`).disconnectSockets(true);
+}
+
 function removeSocketPlayerFromRoom(socket: Socket, roomId: string, userId: string) {
   const room = rooms.get(roomId);
   if (!room) return;
 
-  socket.leave(roomId);
+  if (!socketSpectator(socket, roomId)) socket.leave(roomId);
   const joinedRooms = (socket.data.joinedRooms as Set<string> | undefined);
   joinedRooms?.delete(roomId);
 
@@ -2041,26 +2143,36 @@ function removeSocketPlayerFromRoom(socket: Socket, roomId: string, userId: stri
   if (!stillConnectedElsewhere && userId) {
     room.connectedPlayers = room.connectedPlayers.filter((p) => p.id !== userId);
     io.to(roomId).emit('room:players_update', room.connectedPlayers);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitLobbyRooms();
   }
 }
 
 io.on('connection', (socket: Socket) => {
   socket.data.joinedRooms = new Set<string>();
-  socket.onAny(() => {
-    setImmediate(scheduleStatePersistence);
+  socket.data.spectateTokens = new Map<string, string>();
+  const account = socketUser(socket);
+  if (account) {
+    socket.data.userId = account.id;
+    socket.join(`account:${account.id}`);
+  }
+  socket.on('error', () => {
+    socket.emit('error:message', { message: 'درخواست اتاق نامعتبر است.' });
+  });
+  socket.use(([event, payload], next) => {
+    if (event === 'join:lobby' || (payload && typeof payload.roomId === 'string')) next();
+    else next(new Error('Invalid room event'));
   });
 
   // Join lobby
   socket.on('join:lobby', () => {
     socket.join('lobby');
-    socket.emit('lobby:rooms_update', Array.from(rooms.values()));
+    socket.emit('lobby:rooms_update', publicRooms());
     socket.emit('site:settings_updated', siteSettings);
   });
 
   // Admin Live Spectator Subscription (joins room updates WITHOUT adding to connectedPlayers)
   socket.on('admin:spectate_room', ({ roomId, token }: { roomId: string; token: string }) => {
-    const adminId = verifyAdminToken(String(token || ''));
+    const adminId = typeof token === 'string' ? verifyAdminToken(token) : null;
     const admin = adminId ? admins.get(adminId) : null;
     if (!admin || !admin.isActive || !hasAdminPermission(admin, ['live_spectate', 'manage_rooms'])) {
       socket.emit('error:message', { message: 'دسترسی بازدید زنده تایید نشد.' });
@@ -2070,6 +2182,7 @@ io.on('connection', (socket: Socket) => {
     const room = rooms.get(roomId);
     if (!room) return;
 
+    socket.data.spectateTokens.set(roomId, token);
     socket.join(roomId);
     socket.emit('admin:spectate_snapshot', {
       room,
@@ -2078,37 +2191,39 @@ io.on('connection', (socket: Socket) => {
   });
 
   socket.on('admin:leave_spectate', ({ roomId }: { roomId: string }) => {
-    if (roomId) socket.leave(roomId);
+    socket.data.spectateTokens.delete(roomId);
+    if (!socket.data.joinedRooms.has(roomId)) socket.leave(roomId);
   });
 
   // Join game room
-  socket.on('join:room', ({ roomId, userId, userName, userAvatar }: { roomId: string; userId: string; userName: string; userAvatar?: string }) => {
+  socket.on('join:room', ({ roomId }: { roomId: string }) => {
     const room = rooms.get(roomId);
     if (!room || room.isEnabled === false) return;
 
     socket.join(roomId);
-    socket.data.userId = userId;
     (socket.data.joinedRooms as Set<string>).add(roomId);
 
     // Track connected player
-    const existingIdx = room.connectedPlayers.findIndex((p) => p.id === userId);
-    if (existingIdx === -1) {
+    const user = socketUser(socket);
+    if (user && !room.connectedPlayers.some((player) => player.id === user.id)) {
       room.connectedPlayers.push({
-        id: userId,
-        name: userName || 'بازیکن',
-        avatar: userAvatar || '',
+        id: user.id,
+        name: user.name,
+        avatar: user.avatar,
       });
     }
 
     // Send room snapshot
-    socket.emit('room:state', room);
+    sendRoomState(socket, room);
     io.to(roomId).emit('room:players_update', room.connectedPlayers);
-    io.emit('lobby:rooms_update', Array.from(rooms.values()));
+    emitLobbyRooms();
   });
 
   // Leave room
-  socket.on('leave:room', ({ roomId, userId }: { roomId: string; userId: string }) => {
-    removeSocketPlayerFromRoom(socket, roomId, userId || socket.data.userId || '');
+  socket.on('leave:room', ({ roomId }: { roomId: string }) => {
+    if (socket.data.joinedRooms.has(roomId)) {
+      removeSocketPlayerFromRoom(socket, roomId, socket.data.userId || '');
+    }
   });
 
   // Clean up connectedPlayers on abrupt socket disconnect (mobile background/tab close)
@@ -2121,15 +2236,15 @@ io.on('connection', (socket: Socket) => {
   });
 
   // Buy Ticket
-  socket.on('buy:ticket', ({ roomId, userId, count }: { roomId: string; userId: string; count?: number }) => {
+  socket.on('buy:ticket', async ({ roomId, count }: { roomId: string; count?: number }) => {
     if (siteSettings.maintenanceMode) {
       socket.emit('error:message', { message: siteSettings.maintenanceMessage });
       return;
     }
 
     const room = rooms.get(roomId);
-    const user = users.get(userId);
-    if (!room || !user) {
+    const user = socketUser(socket);
+    if (!room || !user || !socket.data.joinedRooms.has(roomId)) {
       socket.emit('error:message', { message: 'اطلاعات اتاق یا کاربر یافت نشد. لطفاً دوباره وارد شوید.' });
       return;
     }
@@ -2157,8 +2272,6 @@ io.on('connection', (socket: Socket) => {
       return;
     }
 
-    socket.join(roomId);
-
     const ticketsToBuy = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
     const currentSold = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
     if (currentSold + ticketsToBuy > room.maxCards) {
@@ -2168,7 +2281,7 @@ io.on('connection', (socket: Socket) => {
 
     const totalCost = room.cardPrice * ticketsToBuy;
 
-    if (user.balance < totalCost) {
+    if (!validMoney(totalCost, 1) || !validMoney(user.balance - totalCost)) {
       socket.emit('error:message', { message: 'موجودی کیف پول شما برای خرید کارت کافی نیست. ابتدا کیف پول خود را شارژ کنید.' });
       return;
     }
@@ -2181,7 +2294,7 @@ io.on('connection', (socket: Socket) => {
     for (let i = 0; i < ticketsToBuy; i++) {
       const matrix = generateTombolaTicket();
       const ticket: Ticket = {
-        id: `tkt_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+        id: crypto.randomUUID(),
         userId: user.id,
         userName: user.name,
         roomId,
@@ -2198,7 +2311,7 @@ io.on('connection', (socket: Socket) => {
 
     // Record transaction
     transactions.unshift({
-      id: `tx_${Date.now()}`,
+      id: crypto.randomUUID(),
       userId: user.id,
       type: 'card_purchase',
       amount: totalCost,
@@ -2223,23 +2336,34 @@ io.on('connection', (socket: Socket) => {
     }
 
     // Notify user with their new tickets and updated balance
+    scheduleStatePersistence();
+    try {
+      await flushPersistentState();
+    } catch (error) {
+      console.error('Failed to persist ticket purchase:', error);
+      socket.emit('error:message', { message: 'وضعیت خرید نامشخص است. قبل از تکرار، کیف پول را بررسی کنید.' });
+      return;
+    }
     socket.emit('ticket:bought', { roomId, tickets: newTickets, balance: user.balance });
+    emitBalance(user);
 
     // Check if 30 cards capacity reached
     const totalCardsSold = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
     if (totalCardsSold >= room.maxCards) {
       startGameForRoom(roomId);
     } else {
-      io.to(roomId).emit('room:state', room);
-      socket.emit('room:state', room);
-      io.emit('lobby:rooms_update', Array.from(rooms.values()));
+      emitRoomState(room);
+      emitLobbyRooms();
     }
   });
 
   // Fast start room trigger or advance to fresh waiting round after game ends
   socket.on('start:game_now', ({ roomId }: { roomId: string }) => {
     const room = rooms.get(roomId);
-    if (!room) return;
+    const user = socketUser(socket);
+    if (!room || room.isEnabled === false || room.isPaused || siteSettings.maintenanceMode ||
+        !user || !socket.data.joinedRooms.has(roomId) ||
+        !room.tickets.some((ticket) => ticket.userId === user.id)) return;
     if (room.status === 'ended') {
       resetRoomToWaiting(roomId);
       return;
@@ -2253,14 +2377,16 @@ io.on('connection', (socket: Socket) => {
   });
 
   // In-room chat
-  socket.on('chat:message', ({ roomId, userId, userName, text }: { roomId: string; userId: string; userName: string; text: string }) => {
+  socket.on('chat:message', ({ roomId, text }: { roomId: string; text: string }) => {
     const cleanText = String(text || '').trim().slice(0, 300);
-    if (!cleanText || !roomId) return;
+    const user = socketUser(socket);
+    const room = rooms.get(roomId);
+    if (!cleanText || !room || room.isEnabled === false || !user || !socket.data.joinedRooms.has(roomId)) return;
 
     const msg: RoomChatMessage = {
-      id: `msg_${Date.now()}`,
-      userId,
-      userName,
+      id: crypto.randomUUID(),
+      userId: user.id,
+      userName: user.name,
       text: cleanText,
       time: new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
     };
@@ -2270,7 +2396,12 @@ io.on('connection', (socket: Socket) => {
     if (existingChat.length > 40) existingChat.shift();
     roomChats.set(roomId, existingChat);
 
-    io.to(roomId).emit('chat:broadcast', msg);
+    scheduleStatePersistence();
+    for (const recipient of roomSockets(roomId)) {
+      if ((recipient.data.joinedRooms.has(roomId) && socketUser(recipient)) || socketSpectator(recipient, roomId)) {
+        recipient.emit('chat:broadcast', msg);
+      }
+    }
   });
 });
 
@@ -2281,14 +2412,26 @@ io.on('connection', (socket: Socket) => {
 let viteServer: { close: () => Promise<void> } | null = null;
 
 async function startServer() {
+  if (isProduction && !database) throw new Error('Production requires DATABASE_URL.');
   if (database) {
+    const writer = await database.connect();
     try {
+      const result = await writer.query<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock(43127, 1) AS acquired'
+      );
+      if (!result.rows[0]?.acquired) throw new Error('Another instance owns the application state.');
+      stateWriter = writer;
+      writer.on('error', (error) => {
+        console.error('Lost the PostgreSQL state writer:', error);
+        process.exit(1);
+      });
       await runDatabaseMigrations();
       await loadPersistentState();
-    } catch (dbErr) {
-      console.warn('[AI Studio] Database connection/migration failed — falling back to in-memory store:', dbErr);
-      await database.end().catch(() => undefined);
-      database = null;
+    } catch (error) {
+      stateWriter = undefined;
+      writer.release(true);
+      await database.end();
+      throw error;
     }
   }
   startGameEngine();
@@ -2335,6 +2478,7 @@ async function shutdown() {
 
     try {
       await flushPersistentState();
+      stateWriter?.release(true);
       await database?.end();
     } catch (persistError) {
       console.error('Failed to flush application state during shutdown:', persistError);

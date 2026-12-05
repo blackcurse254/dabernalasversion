@@ -65,6 +65,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
   const [bootName, setBootName] = useState('مدیر کل');
   const [bootUsername, setBootUsername] = useState('admin');
   const [bootPhone, setBootPhone] = useState(defaultPhone);
+  const [bootstrapSecret, setBootstrapSecret] = useState('');
   const [bootPassword, setBootPassword] = useState('');
   const [bootConfirm, setBootConfirm] = useState('');
 
@@ -138,6 +139,7 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
         username: cleanUser,
         phone: cleanPhone,
         password: bootPassword,
+        bootstrapSecret,
       });
       onSuccess(res.admin, res.token);
     } catch (err: unknown) {
@@ -296,6 +298,18 @@ export const AdminAuthModal: React.FC<AdminAuthModalProps> = ({
                 />
               </div>
             </div>
+
+            <label className="block text-xs font-bold text-slate-300">
+              کلید راه‌اندازی مدیریت
+              <input
+                type="password"
+                required
+                dir="ltr"
+                value={bootstrapSecret}
+                onChange={(e) => setBootstrapSecret(e.target.value)}
+                className="mt-1 w-full h-11 bg-[#08090d] border border-amber-500/30 rounded-xl px-3.5 text-sm text-white outline-none"
+              />
+            </label>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>

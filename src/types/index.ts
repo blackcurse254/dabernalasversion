@@ -24,7 +24,7 @@ export interface User {
 export interface Transaction {
   id: string;
   userId: string;
-  type: 'deposit' | 'withdraw' | 'card_purchase' | 'game_prize' | 'wheel_prize';
+  type: 'deposit' | 'withdraw' | 'card_purchase' | 'game_prize' | 'wheel_prize' | 'wheel_purchase';
   amount: number;
   status: 'successful' | 'pending' | 'failed';
   title: string;
@@ -73,9 +73,9 @@ export interface GameRoom {
   connectedPlayers: { id: string; name: string; avatar: string }[];
   participants: Participant[];
   winners: {
-    line1?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
-    line2?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
-    tombola?: { userId: string; name: string; prize: number; ticketId: string; atNumber: number };
+    line1?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
+    line2?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
+    tombola?: { userId: string; name: string; prize: number; ticketId?: string; atNumber: number };
   };
 }
 

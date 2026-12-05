@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ArrowRight,
   Plus,
@@ -94,6 +94,8 @@ export const WalletView: React.FC<WalletViewProps> = ({
     setTimeout(() => setCopiedCode(null), 2000);
   };
 
+  const withdrawalAttempt = useRef<{ details: string; id: string } | null>(null);
+
   const handleWithdrawSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -124,13 +126,20 @@ export const WalletView: React.FC<WalletViewProps> = ({
 
     setIsSubmitting(true);
     try {
+      const holder = cardHolder.trim() || user.name;
+      const details = JSON.stringify([withdrawAmount, cleanSheba, holder]);
+      if (withdrawalAttempt.current?.details !== details) {
+        withdrawalAttempt.current = { details, id: crypto.randomUUID() };
+      }
       const res = await requestWithdraw({
         userId: user.id,
         amount: withdrawAmount,
         sheba: cleanSheba,
-        cardHolder: cardHolder.trim() || user.name,
+        cardHolder: holder,
+        requestId: withdrawalAttempt.current.id,
       });
 
+      withdrawalAttempt.current = null;
       setFeedback({ type: 'success', message: res.message });
       onUpdateUser({ balance: res.balance });
       setTransactions((prev) => [res.transaction, ...prev]);
@@ -231,6 +240,8 @@ export const WalletView: React.FC<WalletViewProps> = ({
         return 'جایزه گردونه شانس';
       case 'card_purchase':
         return 'خرید کارت بازی';
+      case 'wheel_purchase':
+        return 'خرید شانس گردونه';
       default:
         return 'تراکنش';
     }

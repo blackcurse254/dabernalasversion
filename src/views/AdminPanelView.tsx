@@ -280,7 +280,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       .catch(() => {})
       .finally(() => setIsLoadingSpectate(false));
 
-    socket.emit('admin:spectate_room', { roomId: spectateRoomId, token });
+    const subscribe = () => socket.emit('admin:spectate_room', { roomId: spectateRoomId, token });
 
     const onSnapshot = ({ room, chat }: { room: GameRoom; chat: RoomChatMessage[] }) => {
       if (room.id === spectateRoomId) {
@@ -334,7 +334,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     };
 
     socket.on('admin:spectate_snapshot', onSnapshot);
-    socket.on('room:state', onRoomState);
+    socket.on('admin:room_state', onRoomState);
+    socket.on('connect', subscribe);
+    if (socket.connected) subscribe();
     socket.on('room:countdown', onCountdown);
     socket.on('room:number_drawn', onNumberDrawn);
     socket.on('room:game_ended', onGameEnded);
@@ -344,7 +346,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     return () => {
       socket.emit('admin:leave_spectate', { roomId: spectateRoomId });
       socket.off('admin:spectate_snapshot', onSnapshot);
-      socket.off('room:state', onRoomState);
+      socket.off('admin:room_state', onRoomState);
+      socket.off('connect', subscribe);
       socket.off('room:countdown', onCountdown);
       socket.off('room:number_drawn', onNumberDrawn);
       socket.off('room:game_ended', onGameEnded);
@@ -859,7 +862,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                             {room.cardPrice.toLocaleString('fa-IR')} ت
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums">
-                            {room.tickets.length.toLocaleString('fa-IR')} / {room.maxCards.toLocaleString('fa-IR')}
+                            {room.participants.reduce((sum, player) => sum + player.cardsCount, 0).toLocaleString('fa-IR')} / {room.maxCards.toLocaleString('fa-IR')}
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums">
                             {room.connectedPlayers.length.toLocaleString('fa-IR')} نفر
@@ -991,7 +994,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         </div>
                         <div className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
                           برگه: {room.cardPrice.toLocaleString('fa-IR')} ت · ظرفیت:{' '}
-                          {room.tickets.length.toLocaleString('fa-IR')}/{room.maxCards.toLocaleString('fa-IR')}
+                          {room.participants.reduce((sum, player) => sum + player.cardsCount, 0).toLocaleString('fa-IR')}/{room.maxCards.toLocaleString('fa-IR')}
                         </div>
                       </div>
 
@@ -1110,7 +1113,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     >
                       <span>{r.name}</span>
                       <span className="font-mono text-[10px] opacity-80">
-                        ({r.tickets.length.toLocaleString('fa-IR')} برگه)
+                        ({r.participants.reduce((sum, player) => sum + player.cardsCount, 0).toLocaleString('fa-IR')} برگه)
                       </span>
                     </button>
                   );
