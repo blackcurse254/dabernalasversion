@@ -409,9 +409,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       name: room.name,
       cardPrice: room.cardPrice,
       maxCards: room.maxCards,
-      line1Prize: room.line1Prize,
-      line2Prize: room.line2Prize,
-      tombolaPrize: room.tombolaPrize,
+      line1Prize: room.baseLine1Prize ?? room.line1Prize,
+      line2Prize: room.baseLine2Prize ?? room.line2Prize,
+      tombolaPrize: room.baseTombolaPrize ?? room.tombolaPrize,
       countdown: room.countdown,
       isEnabled: room.isEnabled !== false,
     });
@@ -1905,7 +1905,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه خط اول</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه خط اول در ظرفیت کامل</label>
                 <input
                   type="number"
                   min={0}
@@ -1916,7 +1916,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه دبرنا پر</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1">جایزه دبرنا پر در ظرفیت کامل</label>
                 <input
                   type="number"
                   min={0}
@@ -1927,6 +1927,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 />
               </div>
             </div>
+            <p className="text-[10px] leading-relaxed text-slate-400">
+              مبالغ بالا برای فروش کامل ظرفیت هستند. با فروش هر کارت، جوایز به همان نسبت افزایش می‌یابند؛ مجموع جوایز حداکثر ۸۵٪ فروش کامل اتاق است.
+            </p>
 
             {editingRoom && (
               <label className="flex items-center justify-between p-3 rounded-xl bg-[#07090d] border border-slate-800 cursor-pointer">
