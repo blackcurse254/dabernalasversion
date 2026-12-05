@@ -1451,6 +1451,25 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
         transaction: priorTx,
       });
     }
+
+    // Migrate deterministic withdrawal transactions created before durable receipts were added.
+    const legacyPrior = transactions.find(
+      (tx) => tx.id === `withdraw:${authedUser.id}:${requestId}` && tx.type === 'withdraw',
+    );
+    if (legacyPrior) {
+      if (legacyPrior.amount !== numAmount || legacyPrior.sheba !== `IR${cleanSheba}`) {
+        return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای برداشت دیگری استفاده شده است.' });
+      }
+      saveIdempotencyReceipt('withdrawal', authedUser.id, requestId, fingerprint, {
+        transactionId: legacyPrior.id,
+      });
+      return res.json({
+        success: true,
+        message: 'درخواست برداشت قبلاً ثبت شده است.',
+        balance: authedUser.balance,
+        transaction: legacyPrior,
+      });
+    }
   }
 
   if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
