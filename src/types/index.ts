@@ -67,6 +67,7 @@ export interface GameRoom {
   baseLine2Prize?: number;
   baseTombolaPrize?: number; // جایزه در ظرفیت کامل
   status: 'waiting' | 'playing' | 'ended';
+  roundId?: string;
   isPaused?: boolean;
   isEnabled?: boolean;
   countdown: number; // Countdown in seconds (e.g. 172 for 02:52)

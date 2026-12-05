@@ -65,6 +65,7 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const activeRoomIdRef = useRef<string | null>(null);
+  const pendingTicketPurchaseRef = useRef<{ roomId: string; count: number; requestId: string } | null>(null);
 
   useEffect(() => {
     activeRoomIdRef.current = activeRoomId;
@@ -98,6 +99,10 @@ export default function App() {
       socket.emit('join:lobby');
       if (activeRoomIdRef.current) {
         socket.emit('join:room', { roomId: activeRoomIdRef.current });
+      }
+      const pendingPurchase = pendingTicketPurchaseRef.current;
+      if (pendingPurchase && pendingPurchase.roomId === activeRoomIdRef.current) {
+        socket.emit('buy:ticket', pendingPurchase);
       }
     }
 
@@ -144,7 +149,25 @@ export default function App() {
       );
     }
 
-    function onTicketBought({ roomId, tickets, balance }: { roomId?: string; tickets: Ticket[]; balance: number }) {
+    function onTicketBought({
+      roomId,
+      tickets,
+      balance,
+      requestId,
+      replayed,
+    }: {
+      roomId?: string;
+      tickets: Ticket[];
+      balance: number;
+      requestId?: string;
+      replayed?: boolean;
+    }) {
+      if (requestId && pendingTicketPurchaseRef.current?.requestId === requestId) {
+        pendingTicketPurchaseRef.current = null;
+      }
+      if (replayed && (!tickets || tickets.length === 0)) {
+        setToastMessage('خرید قبلی ثبت شده است، اما آن دور پایان یافته؛ مبلغ دوباره کسر نشده است.');
+      }
       setUser((prev) => (prev ? { ...prev, balance } : null));
       if (tickets && tickets.length > 0) {
         const targetRoomId = roomId || tickets[0]?.roomId;
@@ -175,7 +198,22 @@ export default function App() {
       setSiteSettings(settings);
     }
 
-    function onErrorMsg({ message }: { message: string }) {
+    function onErrorMsg({
+      message,
+      requestId,
+      retryable,
+    }: {
+      message: string;
+      requestId?: string;
+      retryable?: boolean;
+    }) {
+      if (
+        requestId &&
+        !retryable &&
+        pendingTicketPurchaseRef.current?.requestId === requestId
+      ) {
+        pendingTicketPurchaseRef.current = null;
+      }
       setToastMessage(message);
     }
 
@@ -236,10 +274,21 @@ export default function App() {
       return;
     }
     if (!activeRoomId) return;
-    socket.emit('buy:ticket', {
-      roomId: activeRoomId,
-      count,
-    });
+
+    const pending = pendingTicketPurchaseRef.current;
+    if (pending) {
+      if (pending.roomId === activeRoomId && pending.count === count) {
+        // Retry the exact same operation; the server will return the first result.
+        socket.emit('buy:ticket', pending);
+      } else {
+        setToastMessage('درخواست خرید قبلی هنوز تعیین تکلیف نشده است؛ لطفاً همان درخواست را دوباره ارسال کنید.');
+      }
+      return;
+    }
+
+    const request = { roomId: activeRoomId, count, requestId: crypto.randomUUID() };
+    pendingTicketPurchaseRef.current = request;
+    socket.emit('buy:ticket', request);
   };
 
   const handleToggleMute = () => {
@@ -262,6 +311,7 @@ export default function App() {
     }
     setAuthToken(null);
     socket.auth = {};
+    pendingTicketPurchaseRef.current = null;
     activeRoomIdRef.current = null;
     setRooms((previous) => previous.map((room) => ({ ...room, tickets: [] })));
     socket.disconnect().connect();

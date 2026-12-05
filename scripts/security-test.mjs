@@ -219,10 +219,155 @@ test('sandbox intent and withdrawal retries apply each balance change once', asy
   assert.equal(second.balance, 30000);
   const resolve = `/admin/transactions/${first.transaction.id}/resolve`;
   await api(base, 'POST', resolve, { decision: 'invalid' }, root.token, 400);
-  await api(base, 'POST', resolve, { decision: 'reject' }, root.token);
-  await api(base, 'POST', resolve, { decision: 'reject' }, root.token, 400);
+  const resolutions = await Promise.allSettled([
+    api(base, 'POST', resolve, { decision: 'reject' }, root.token),
+    api(base, 'POST', resolve, { decision: 'reject' }, root.token),
+  ]);
+  assert.equal(resolutions.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(resolutions.filter((result) => result.status === 'rejected').length, 1);
+  await api(base, 'POST', '/wallet/withdraw', { ...request, amount: 25000 }, token, 409);
   assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.balance, 50000);
   assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.id, user.id);
+});
+
+test('ticket purchase retries return the original cards without charging twice', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000801');
+  const root = await bootstrap(base);
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { type: 'credit', amount: 100000 }, root.token);
+
+  const { rooms } = await api(base, 'GET', '/rooms');
+  const room = rooms.find((item) => item.id === 'room_5k');
+  assert.ok(room);
+  const socket = await connect(t, base, token);
+  const joined = event(socket, 'room:state');
+  socket.emit('join:room', { roomId: room.id });
+  await joined;
+
+  const requestId = crypto.randomUUID();
+  const firstEvent = event(socket, 'ticket:bought', (value) => value.requestId === requestId);
+  socket.emit('buy:ticket', { roomId: room.id, count: 1, requestId });
+  const first = await firstEvent;
+  assert.equal(first.tickets.length, 1);
+  assert.equal(first.balance, 95000);
+
+  const started = event(socket, 'room:state', (value) => value.status === 'playing');
+  socket.emit('start:game_now', { roomId: room.id });
+  await started;
+
+  const replayEvent = event(socket, 'ticket:bought', (value) => value.requestId === requestId);
+  socket.emit('buy:ticket', { roomId: room.id, count: 1, requestId });
+  const replay = await replayEvent;
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.tickets.map((ticket) => ticket.id), first.tickets.map((ticket) => ticket.id));
+  assert.equal(replay.balance, 95000);
+
+  const conflict = event(socket, 'error:message', (value) => value.requestId === requestId);
+  socket.emit('buy:ticket', { roomId: room.id, count: 2, requestId });
+  assert.match((await conflict).message, /شناسه/);
+
+  const wallet = await api(base, 'GET', '/wallet/transactions', undefined, token);
+  assert.equal(wallet.transactions.filter((tx) => tx.type === 'card_purchase').length, 1);
+  const snapshot = (await api(base, 'GET', '/rooms')).rooms.find((item) => item.id === room.id);
+  assert.equal(snapshot.participants.reduce((sum, player) => sum + player.cardsCount, 0), 1);
+});
+
+test('wheel spin retries return the original result and apply one paid spin', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000802');
+  const root = await bootstrap(base);
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { type: 'credit', amount: 100000 }, root.token);
+
+  const requestId = crypto.randomUUID();
+  const request = { requestId };
+  const [first, replay] = await Promise.all([
+    api(base, 'POST', '/wheel/spin', request, token),
+    api(base, 'POST', '/wheel/spin', request, token),
+  ]);
+  assert.deepEqual(replay.prize, first.prize);
+  assert.equal(replay.user.balance, first.user.balance);
+  assert.equal(replay.user.spinsLeft, first.user.spinsLeft);
+
+  const wallet = await api(base, 'GET', '/wallet/transactions', undefined, token);
+  assert.equal(wallet.transactions.filter((tx) => tx.type === 'wheel_purchase').length, 1);
+  assert.ok(wallet.transactions.filter((tx) => tx.type === 'wheel_prize').length <= 1);
+});
+
+test('admin wallet adjustments are idempotent for the same request ID', async (t) => {
+  const { base } = await startServer(t);
+  const { user } = await makePlayer(base, '09120000803');
+  const root = await bootstrap(base);
+  const requestId = crypto.randomUUID();
+  const adjustment = { type: 'credit', amount: 25000, note: 'test adjustment', requestId };
+
+  const [first, replay] = await Promise.all([
+    api(base, 'POST', `/admin/users/${user.id}/adjust-balance`, adjustment, root.token),
+    api(base, 'POST', `/admin/users/${user.id}/adjust-balance`, adjustment, root.token),
+  ]);
+  assert.equal(first.transaction.id, replay.transaction.id);
+  assert.equal(first.user.balance, 25000);
+  assert.equal(replay.user.balance, 25000);
+
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { ...adjustment, amount: 30000 }, root.token, 409);
+});
+
+test('winner credits are unique within a round and repeat in a new round', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000804');
+  const root = await bootstrap(base);
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { type: 'credit', amount: 100000 }, root.token);
+
+  const roomId = 'room_5k';
+  const socket = await connect(t, base, token);
+  const joined = event(socket, 'room:state');
+  socket.emit('join:room', { roomId });
+  await joined;
+
+  async function buyOne(requestId) {
+    const bought = event(socket, 'ticket:bought', (value) => value.requestId === requestId);
+    socket.emit('buy:ticket', { roomId, count: 1, requestId });
+    await bought;
+  }
+  async function playRound() {
+    await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'start_now' }, root.token);
+    let snapshot;
+    for (let draw = 0; draw < 90; draw++) {
+      snapshot = (await api(base, 'GET', '/rooms')).rooms.find((room) => room.id === roomId);
+      if (snapshot.status !== 'playing') break;
+      await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'draw_next' }, root.token);
+    }
+    snapshot = (await api(base, 'GET', '/rooms')).rooms.find((room) => room.id === roomId);
+    assert.equal(snapshot.status, 'ended');
+    assert.ok(snapshot.winners.line1);
+    assert.ok(snapshot.winners.line2);
+    assert.ok(snapshot.winners.tombola);
+    const prizes = (await api(base, 'GET', '/wallet/transactions', undefined, token))
+      .transactions.filter((tx) => tx.type === 'game_prize');
+    assert.equal(prizes.length % 3, 0);
+    const roundPrizes = prizes.filter((tx) => tx.id.startsWith(`prize:${roomId}:${snapshot.roundId}:`));
+    assert.equal(roundPrizes.length, 3);
+    assert.equal(new Set(roundPrizes.map((tx) => tx.id)).size, 3);
+    return { roundId: snapshot.roundId, prizeIds: roundPrizes.map((tx) => tx.id) };
+  }
+
+  const firstRequestId = crypto.randomUUID();
+  await buyOne(firstRequestId);
+  const firstRound = await playRound();
+  await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'reset' }, root.token);
+
+  const secondRequestId = crypto.randomUUID();
+  await buyOne(secondRequestId);
+  const secondRound = await playRound();
+  assert.notEqual(secondRound.roundId, firstRound.roundId);
+  assert.ok(firstRound.prizeIds.every((id) => !secondRound.prizeIds.includes(id)));
+
+  const finalTransactions = (await api(base, 'GET', '/wallet/transactions', undefined, token))
+    .transactions.filter((tx) => tx.type === 'game_prize');
+  assert.equal(finalTransactions.length, 6);
 });
 
 test('room prizes scale with sold cards and stay fixed for the active round', async (t) => {
@@ -304,14 +449,37 @@ test('PostgreSQL persists wallet changes across restart', { skip: !process.env.S
   await api(first.base, 'PUT', '/admin/site/settings', { minWithdraw: 10000 }, root.token);
   const request = { amount: 20000, sheba: '2'.repeat(24), requestId: crypto.randomUUID() };
   const withdrawal = await api(first.base, 'POST', '/wallet/withdraw', request, token);
+  const adjustment = {
+    type: 'credit',
+    amount: 10000,
+    note: 'persisted idempotency check',
+    requestId: crypto.randomUUID(),
+  };
+  const firstAdjustment = await api(
+    first.base,
+    'POST',
+    `/admin/users/${user.id}/adjust-balance`,
+    adjustment,
+    root.token,
+  );
   await first.stop();
 
   const second = await startServer(t, { ...env, NODE_ENV: 'production', ENABLE_TEST_OTP: 'true' });
   await api(second.base, 'POST', '/auth/send-otp', { phone: '09120000602' }, undefined, 503);
   await api(second.base, 'POST', '/wallet/deposit/verify', { status: 'successful' }, token, 503);
+  const adjustmentReplay = await api(
+    second.base,
+    'POST',
+    `/admin/users/${user.id}/adjust-balance`,
+    adjustment,
+    root.token,
+  );
+  assert.equal(adjustmentReplay.transaction.id, firstAdjustment.transaction.id);
+  assert.equal(adjustmentReplay.user.balance, 30000);
+
   const replay = await api(second.base, 'POST', '/wallet/withdraw', request, token);
-  assert.equal(replay.balance, 20000);
+  assert.equal(replay.balance, 30000);
   assert.equal(replay.transaction.id, withdrawal.transaction.id);
   const list = await api(second.base, 'GET', '/wallet/transactions', undefined, token);
-  assert.equal(list.transactions.length, 2);
+  assert.equal(list.transactions.length, 3);
 });
