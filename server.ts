@@ -2481,25 +2481,77 @@ io.on('connection', (socket: Socket) => {
     }
   });
 
-  // Buy Ticket
-  socket.on('buy:ticket', async ({ roomId, count }: { roomId: string; count?: number }) => {
+  // Buy Ticket — idempotent when the client supplies a requestId.
+  socket.on('buy:ticket', async ({ roomId, count, requestId }: { roomId: string; count?: number; requestId?: string }) => {
+    const user = socketUser(socket);
+    if (!user) {
+      socket.emit('error:message', { message: 'ابتدا وارد حساب کاربری خود شوید.', requestId });
+      return;
+    }
+    if (requestId !== undefined && !isValidRequestId(requestId)) {
+      socket.emit('error:message', { message: 'شناسه درخواست خرید نامعتبر است.', requestId });
+      return;
+    }
+
+    const ticketsToBuy = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
+    const fingerprint = JSON.stringify({ roomId, count: ticketsToBuy });
+    const rejectPurchase = (message: string, retryable = false) => {
+      socket.emit('error:message', { message, requestId, retryable });
+    };
+
+    // Resolve retries before checking room status: the original purchase may have
+    // already started the game or the round may have ended while the reply was lost.
+    if (requestId) {
+      const prior = findIdempotencyReceipt('ticket_purchase', user.id, requestId, fingerprint);
+      if (prior.conflict) {
+        rejectPurchase('شناسه این درخواست قبلاً برای خرید دیگری استفاده شده است.');
+        return;
+      }
+      if (prior.receipt) {
+        const priorRoomId = String(prior.receipt.result.roomId || roomId);
+        const priorTicketIds = Array.isArray(prior.receipt.result.ticketIds)
+          ? prior.receipt.result.ticketIds.filter((id): id is string => typeof id === 'string')
+          : [];
+        const priorRoom = rooms.get(priorRoomId);
+        const priorTickets = priorRoom
+          ? priorRoom.tickets.filter((ticket) => ticket.userId === user.id && priorTicketIds.includes(ticket.id))
+          : [];
+        scheduleStatePersistence();
+        try {
+          await flushPersistentState();
+        } catch (error) {
+          console.error('Failed to persist ticket purchase retry:', error);
+          rejectPurchase('وضعیت خرید قبلی هنوز در حال ذخیره‌سازی است؛ همین درخواست را دوباره امتحان کنید.', true);
+          return;
+        }
+        socket.emit('ticket:bought', {
+          roomId: priorRoomId,
+          tickets: priorTickets,
+          balance: user.balance,
+          requestId,
+          replayed: true,
+        });
+        emitBalance(user);
+        return;
+      }
+    }
+
     if (siteSettings.maintenanceMode) {
-      socket.emit('error:message', { message: siteSettings.maintenanceMessage });
+      rejectPurchase(siteSettings.maintenanceMessage);
       return;
     }
 
     const room = rooms.get(roomId);
-    const user = socketUser(socket);
-    if (!room || !user || !socket.data.joinedRooms.has(roomId)) {
-      socket.emit('error:message', { message: 'اطلاعات اتاق یا کاربر یافت نشد. لطفاً دوباره وارد شوید.' });
+    if (!room || !socket.data.joinedRooms.has(roomId)) {
+      rejectPurchase('اطلاعات اتاق یا کاربر یافت نشد. لطفاً دوباره وارد شوید.');
       return;
     }
     if (user.isBanned) {
-      socket.emit('error:message', { message: 'حساب کاربری شما مسدود شده است.' });
+      rejectPurchase('حساب کاربری شما مسدود شده است.');
       return;
     }
     if (room.isEnabled === false) {
-      socket.emit('error:message', { message: 'این میز در حال حاضر توسط مدیریت غیرفعال شده است.' });
+      rejectPurchase('این میز در حال حاضر توسط مدیریت غیرفعال شده است.');
       return;
     }
 
@@ -2509,30 +2561,28 @@ io.on('connection', (socket: Socket) => {
     }
 
     if (room.status === 'playing') {
-      socket.emit('error:message', { message: 'بازی در حال قرعه‌کشی است؛ لطفاً تا پایان این دور صبر کنید.' });
+      rejectPurchase('بازی در حال قرعه‌کشی است؛ لطفاً تا پایان این دور صبر کنید.');
       return;
     }
 
     if (room.status === 'ended') {
-      socket.emit('error:message', { message: 'این دور به پایان رسیده است؛ چند ثانیه تا شروع دور جدید صبر کنید.' });
+      rejectPurchase('این دور به پایان رسیده است؛ چند ثانیه تا شروع دور جدید صبر کنید.');
       return;
     }
 
-    const ticketsToBuy = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
     const currentSold = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
     if (currentSold + ticketsToBuy > room.maxCards) {
-      socket.emit('error:message', { message: 'ظرفیت کارت‌های این اتاق تکمیل شده است.' });
+      rejectPurchase('ظرفیت کارت‌های این اتاق تکمیل شده است.');
       return;
     }
 
     const totalCost = room.cardPrice * ticketsToBuy;
-
     if (!validMoney(totalCost, 1) || !validMoney(user.balance - totalCost)) {
-      socket.emit('error:message', { message: 'موجودی کیف پول شما برای خرید کارت کافی نیست. ابتدا کیف پول خود را شارژ کنید.' });
+      rejectPurchase('موجودی کیف پول شما برای خرید کارت کافی نیست. ابتدا کیف پول خود را شارژ کنید.');
       return;
     }
 
-    // Deduct cost
+    // All state changes below are synchronous and form one in-memory purchase.
     user.balance -= totalCost;
     user.stats.gamesPlayed += ticketsToBuy;
 
@@ -2555,9 +2605,9 @@ io.on('connection', (socket: Socket) => {
       newTickets.push(ticket);
     }
 
-    // Record transaction
+    const transactionId = requestId ? `ticket:${user.id}:${requestId}` : crypto.randomUUID();
     transactions.unshift({
-      id: crypto.randomUUID(),
+      id: transactionId,
       userId: user.id,
       type: 'card_purchase',
       amount: totalCost,
@@ -2565,10 +2615,9 @@ io.on('connection', (socket: Socket) => {
       title: `خرید ${ticketsToBuy} کارت دبرنا`,
       description: `اتاق ${room.name}`,
       date: 'هم‌اکنون',
-      trackingCode: `TKT-${Math.floor(100000 + Math.random() * 900000)}`,
+      trackingCode: `TKT-${crypto.randomInt(100000, 999999)}`,
     });
 
-    // Update participants list
     const pIndex = room.participants.findIndex((p) => p.id === user.id);
     if (pIndex !== -1) {
       room.participants[pIndex].cardsCount += ticketsToBuy;
@@ -2581,22 +2630,27 @@ io.on('connection', (socket: Socket) => {
       });
     }
 
-    // Recalculate the live prize amounts from the actual sold-card count.
     updateRoomPrizes(room);
+    if (requestId) {
+      saveIdempotencyReceipt('ticket_purchase', user.id, requestId, fingerprint, {
+        roomId,
+        ticketIds: newTickets.map((ticket) => ticket.id),
+        transactionId,
+      });
+    }
 
-    // Notify user with their new tickets and updated balance
     scheduleStatePersistence();
     try {
       await flushPersistentState();
     } catch (error) {
       console.error('Failed to persist ticket purchase:', error);
-      socket.emit('error:message', { message: 'وضعیت خرید نامشخص است. قبل از تکرار، کیف پول را بررسی کنید.' });
+      rejectPurchase('وضعیت خرید نامشخص است؛ قبل از تکرار، همین درخواست را دوباره ارسال کنید.', true);
       return;
     }
-    socket.emit('ticket:bought', { roomId, tickets: newTickets, balance: user.balance });
+
+    socket.emit('ticket:bought', { roomId, tickets: newTickets, balance: user.balance, requestId });
     emitBalance(user);
 
-    // Check if 30 cards capacity reached
     const totalCardsSold = room.participants.reduce((sum, p) => sum + p.cardsCount, 0);
     if (totalCardsSold >= room.maxCards) {
       startGameForRoom(roomId);
