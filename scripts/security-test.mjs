@@ -314,6 +314,62 @@ test('admin wallet adjustments are idempotent for the same request ID', async (t
     { ...adjustment, amount: 30000 }, root.token, 409);
 });
 
+test('winner credits are unique within a round and repeat in a new round', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000804');
+  const root = await bootstrap(base);
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { type: 'credit', amount: 100000 }, root.token);
+
+  const roomId = 'room_5k';
+  const socket = await connect(t, base, token);
+  const joined = event(socket, 'room:state');
+  socket.emit('join:room', { roomId });
+  await joined;
+
+  async function buyOne(requestId) {
+    const bought = event(socket, 'ticket:bought', (value) => value.requestId === requestId);
+    socket.emit('buy:ticket', { roomId, count: 1, requestId });
+    await bought;
+  }
+  async function playRound() {
+    await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'start_now' }, root.token);
+    let snapshot;
+    for (let draw = 0; draw < 90; draw++) {
+      snapshot = (await api(base, 'GET', '/rooms')).rooms.find((room) => room.id === roomId);
+      if (snapshot.status !== 'playing') break;
+      await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'draw_next' }, root.token);
+    }
+    snapshot = (await api(base, 'GET', '/rooms')).rooms.find((room) => room.id === roomId);
+    assert.equal(snapshot.status, 'ended');
+    assert.ok(snapshot.winners.line1);
+    assert.ok(snapshot.winners.line2);
+    assert.ok(snapshot.winners.tombola);
+    const prizes = (await api(base, 'GET', '/wallet/transactions', undefined, token))
+      .transactions.filter((tx) => tx.type === 'game_prize');
+    assert.equal(prizes.length % 3, 0);
+    const roundPrizes = prizes.filter((tx) => tx.id.startsWith(`prize:${roomId}:${snapshot.roundId}:`));
+    assert.equal(roundPrizes.length, 3);
+    assert.equal(new Set(roundPrizes.map((tx) => tx.id)).size, 3);
+    return { roundId: snapshot.roundId, prizeIds: roundPrizes.map((tx) => tx.id) };
+  }
+
+  const firstRequestId = crypto.randomUUID();
+  await buyOne(firstRequestId);
+  const firstRound = await playRound();
+  await api(base, 'POST', `/admin/rooms/${roomId}/control`, { action: 'reset' }, root.token);
+
+  const secondRequestId = crypto.randomUUID();
+  await buyOne(secondRequestId);
+  const secondRound = await playRound();
+  assert.notEqual(secondRound.roundId, firstRound.roundId);
+  assert.ok(firstRound.prizeIds.every((id) => !secondRound.prizeIds.includes(id)));
+
+  const finalTransactions = (await api(base, 'GET', '/wallet/transactions', undefined, token))
+    .transactions.filter((tx) => tx.type === 'game_prize');
+  assert.equal(finalTransactions.length, 6);
+});
+
 test('room prizes scale with sold cards and stay fixed for the active round', async (t) => {
   const { base } = await startServer(t);
   const { user, token } = await makePlayer(base, '09120000701');
