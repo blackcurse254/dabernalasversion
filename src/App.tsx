@@ -65,15 +65,10 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const activeRoomIdRef = useRef<string | null>(null);
-  const userRef = useRef<User | null>(null);
 
   useEffect(() => {
     activeRoomIdRef.current = activeRoomId;
   }, [activeRoomId]);
-
-  useEffect(() => {
-    userRef.current = user;
-  }, [user]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -102,12 +97,7 @@ export default function App() {
       setIsConnected(true);
       socket.emit('join:lobby');
       if (activeRoomIdRef.current) {
-        socket.emit('join:room', {
-          roomId: activeRoomIdRef.current,
-          userId: userRef.current?.id || 'guest',
-          userName: userRef.current?.name || 'مهمان',
-          userAvatar: userRef.current?.avatar,
-        });
+        socket.emit('join:room', { roomId: activeRoomIdRef.current });
       }
     }
 
@@ -116,7 +106,12 @@ export default function App() {
     }
 
     function onRoomsUpdate(updatedRooms: GameRoom[]) {
-      setRooms(updatedRooms);
+      setRooms((previous) => updatedRooms.map((room) => ({
+        ...room,
+        tickets: room.id === activeRoomIdRef.current
+          ? previous.find((existing) => existing.id === room.id)?.tickets || []
+          : [],
+      })));
     }
 
     function onRoomState(room: GameRoom) {
@@ -217,26 +212,20 @@ export default function App() {
 
   const handleJoinRoom = (roomId: string) => {
     if (activeRoomId && activeRoomId !== roomId) {
-      socket.emit('leave:room', {
-        roomId: activeRoomId,
-        userId: user?.id || 'guest',
-      });
+      socket.emit('leave:room', { roomId: activeRoomId });
     }
     setActiveRoomId(roomId);
     socket.emit('join:room', {
       roomId,
-      userId: user?.id || 'guest',
-      userName: user?.name || 'مهمان',
-      userAvatar: user?.avatar,
+
+
+
     });
   };
 
   const handleLeaveRoom = () => {
     if (activeRoomId) {
-      socket.emit('leave:room', {
-        roomId: activeRoomId,
-        userId: user?.id || 'guest',
-      });
+      socket.emit('leave:room', { roomId: activeRoomId });
       setActiveRoomId(null);
     }
   };
@@ -249,7 +238,6 @@ export default function App() {
     if (!activeRoomId) return;
     socket.emit('buy:ticket', {
       roomId: activeRoomId,
-      userId: user.id,
       count,
     });
   };
@@ -264,16 +252,19 @@ export default function App() {
     setAuthToken(authedToken);
     setToken(authedToken);
     setUser(authedUser);
+    socket.auth = { token: authedToken };
+    socket.disconnect().connect();
   };
 
   const handleLogout = () => {
     if (activeRoomId) {
-      socket.emit('leave:room', {
-        roomId: activeRoomId,
-        userId: user?.id || 'guest',
-      });
+      socket.emit('leave:room', { roomId: activeRoomId });
     }
     setAuthToken(null);
+    socket.auth = {};
+    activeRoomIdRef.current = null;
+    setRooms((previous) => previous.map((room) => ({ ...room, tickets: [] })));
+    socket.disconnect().connect();
     setAdminAuthToken(null);
     setAdmin(null);
     setIsAdminMode(false);
@@ -320,10 +311,7 @@ export default function App() {
 
   const handleTabChange = (tab: TabType) => {
     if (activeRoomId) {
-      socket.emit('leave:room', {
-        roomId: activeRoomId,
-        userId: user?.id || 'guest',
-      });
+      socket.emit('leave:room', { roomId: activeRoomId });
     }
     setActiveTab(tab);
     setIsInLobby(false);
@@ -548,7 +536,6 @@ export default function App() {
           isOpen={!!checkoutData}
           trackingCode={checkoutData.trackingCode}
           amount={checkoutData.amount}
-          userId={user.id}
           gateway={checkoutData.gateway}
           onSuccess={handleCheckoutSuccess}
           onCancel={() => setCheckoutData(null)}

@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { io } from 'socket.io-client';
+
+const bootstrapSecret = 'disposable-security-test-bootstrap';
+const password = 'disposable-manager-test-password';
+
+async function startServer(t, env = {}) {
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const { port } = listener.address();
+  await new Promise((resolve) => listener.close(resolve));
+  const base = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      NODE_ENV: 'test',
+      DOTENV_CONFIG_PATH: '/dev/null',
+      DATABASE_URL: '',
+      AMOOT_TOKEN: '',
+      ADMIN_PASSWORD: '',
+      ADMIN_BOOTSTRAP_SECRET: bootstrapSecret,
+      OTP_SECRET: 'disposable-security-test-session-signing-secret',
+      ENABLE_TEST_OTP: 'true',
+      ENABLE_TEST_PAYMENTS: 'true',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = once(child, 'exit');
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  };
+  t.after(stop);
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if (child.exitCode !== null) throw new Error(output);
+    if (await fetch(base + '/api/health').then((res) => res.ok, () => false)) {
+      return { base, stop };
+    }
+    await delay(100);
+  }
+  throw new Error(output);
+}
+
+async function api(base, method, path, body, token, expected = 200) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(base + '/api' + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const raw = await response.text();
+  assert.equal(response.status, expected, `${method} ${path}: ${raw}`);
+  return response.headers.get('content-type')?.includes('application/json') ? JSON.parse(raw) : raw;
+}
+
+async function makePlayer(base, phone) {
+  const { previewCode } = await api(base, 'POST', '/auth/send-otp', { phone });
+  assert.match(previewCode, /^\d{5}$/);
+  return api(base, 'POST', '/auth/verify-otp', { phone, code: previewCode });
+}
+
+async function bootstrap(base) {
+  const details = { name: 'Root', username: 'root', phone: '09120000100', password };
+  await api(base, 'POST', '/admin/auth/bootstrap', details, undefined, 403);
+  return api(base, 'POST', '/admin/auth/bootstrap', { ...details, bootstrapSecret });
+}
+
+function event(socket, name, predicate = () => true) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      socket.off(name, handler);
+      reject(new Error(`Timed out waiting for ${name}`));
+    }, 3000);
+    function handler(value) {
+      if (!predicate(value)) return;
+      clearTimeout(timeout);
+      socket.off(name, handler);
+      resolve(value);
+    }
+    socket.on(name, handler);
+  });
+}
+
+async function connect(t, base, token) {
+  const socket = io(base, { auth: { token }, autoConnect: false, reconnection: false });
+  t.after(() => socket.disconnect());
+  const connected = event(socket, 'connect');
+  socket.connect();
+  await connected;
+  return socket;
+}
+
+test('OTP challenges require issuance, enforce a guess limit, and are single-use', async (t) => {
+  const { base } = await startServer(t);
+  const phone = '09120000201';
+  await api(base, 'POST', '/auth/verify-otp', { phone, code: '12345' }, undefined, 400);
+  const challenge = await api(base, 'POST', '/auth/send-otp', { phone });
+  await api(base, 'POST', '/auth/send-otp', { phone }, undefined, 429);
+  const wrongCode = challenge.previewCode === '10000' ? '10001' : '10000';
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await api(base, 'POST', '/auth/verify-otp', { phone, code: wrongCode }, undefined, 400);
+  }
+  await api(base, 'POST', '/auth/verify-otp', { phone, code: challenge.previewCode }, undefined, 400);
+
+  const secondPhone = '09120000202';
+  const { previewCode } = await api(base, 'POST', '/auth/send-otp', { phone: secondPhone });
+  const { token, user } = await api(base, 'POST', '/auth/verify-otp', { phone: secondPhone, code: previewCode });
+  await api(base, 'POST', '/auth/verify-otp', { phone: secondPhone, code: previewCode }, undefined, 400);
+  assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.id, user.id);
+  assert.equal((await api(base, 'GET', '/auth/me', undefined, token + 'é')).user, null);
+  await api(base, 'GET', '/admin/overview', undefined, token, 401);
+});
+
+test('socket actions use the session and send cards and wallet updates privately', async (t) => {
+  const { base } = await startServer(t);
+  const player = await makePlayer(base, '09120000301');
+  const other = await makePlayer(base, '09120000302');
+  const root = await bootstrap(base);
+  const { rooms: [room] } = await api(base, 'GET', '/rooms');
+  const owner = await connect(t, base, player.token);
+  const observer = await connect(t, base, other.token);
+  const guest = await connect(t, base);
+
+  const ownerJoined = event(owner, 'room:state');
+  const observerJoined = event(observer, 'room:state');
+  owner.emit('join:room', { roomId: room.id });
+  observer.emit('join:room', { roomId: room.id });
+  await Promise.all([ownerJoined, observerJoined]);
+
+  const rejected = event(guest, 'error:message');
+  guest.emit('buy:ticket', { roomId: room.id, count: 1 });
+  await rejected;
+
+  const balance = event(owner, 'user:balance_updated');
+  const otherUpdates = [];
+  observer.on('user:balance_updated', (update) => otherUpdates.push(update));
+  await api(base, 'POST', `/admin/users/${player.user.id}/adjust-balance`,
+    { type: 'credit', amount: 1_000_000 }, root.token);
+  assert.equal((await balance).userId, player.user.id);
+
+  const bought = event(owner, 'ticket:bought');
+  const otherRoom = event(observer, 'room:state');
+  owner.emit('buy:ticket', { roomId: room.id, count: 1, userId: other.user.id });
+  const purchase = await bought;
+  assert.equal(purchase.tickets[0].userId, player.user.id);
+  assert.deepEqual((await otherRoom).tickets, []);
+  assert.deepEqual((await api(base, 'GET', '/rooms')).rooms[0].tickets, []);
+  assert.deepEqual(otherUpdates, []);
+
+  const chat = event(owner, 'chat:broadcast');
+  observer.emit('chat:message', { roomId: room.id, text: 'hello', userId: player.user.id });
+  assert.equal((await chat).userId, other.user.id);
+
+  const adminSnapshot = event(guest, 'admin:spectate_snapshot');
+  guest.emit('admin:spectate_room', { roomId: room.id, token: root.token });
+  assert.equal((await adminSnapshot).room.tickets[0].id, purchase.tickets[0].id);
+
+  const disconnected = event(owner, 'disconnect');
+  await api(base, 'POST', `/admin/users/${player.user.id}/toggle-ban`, {}, root.token);
+  await disconnected;
+  await api(base, 'GET', '/wallet/transactions', undefined, player.token, 401);
+  await api(base, 'POST', `/admin/users/${player.user.id}/toggle-ban`, {}, root.token);
+  await api(base, 'GET', '/wallet/transactions', undefined, player.token, 401);
+});
+
+test('admin permissions constrain delegation and account changes invalidate sessions', async (t) => {
+  const { base } = await startServer(t);
+  const root = await bootstrap(base);
+  async function createManager(username, phone, permissions, token = root.token, expected = 200) {
+    return api(base, 'POST', '/admin/managers', { name: username, username, phone, password, permissions }, token, expected);
+  }
+  const { manager } = await createManager('delegate', '09120000401', ['manage_admins']);
+  const { manager: finance } = await createManager('finance', '09120000402', ['manage_users_wallet']);
+  const { token } = await api(base, 'POST', '/admin/auth/login-password', { username: 'delegate', password });
+  await createManager('higher', '09120000403', ['manage_users_wallet'], token, 403);
+  await api(base, 'PUT', `/admin/managers/${finance.id}`, { password: 'changed-password' }, token, 403);
+  await api(base, 'GET', '/admin/users', undefined, token, 403);
+  const overview = await api(base, 'GET', '/admin/overview', undefined, token);
+  assert.deepEqual(overview.recentTransactions, []);
+  assert.ok(overview.rooms.every((room) => room.tickets.length === 0));
+  await api(base, 'PUT', `/admin/managers/${manager.id}`, { password: 'changed-password' }, root.token);
+  await api(base, 'GET', '/admin/overview', undefined, token, 401);
+});
+
+test('sandbox intent and withdrawal retries apply each balance change once', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000501');
+  const other = await makePlayer(base, '09120000502');
+  const root = await bootstrap(base);
+  const { trackingCode } = await api(base, 'POST', '/wallet/deposit', { amount: 50000 }, token);
+  async function verify(useToken, expected = 200) {
+    return api(base, 'POST', '/wallet/deposit/verify', { trackingCode, amount: 90000, status: 'successful' }, useToken, expected);
+  }
+  await verify(other.token, 404);
+  const results = await Promise.all([verify(token), verify(token)]);
+  assert.equal(results[0].transaction.amount, 50000);
+  assert.equal(results[1].transaction.id, results[0].transaction.id);
+  assert.equal(results[1].balance, 50000);
+
+  await api(base, 'PUT', '/admin/site/settings', { minWithdraw: 10000 }, root.token);
+  const request = { amount: 20000, sheba: '1'.repeat(24), requestId: crypto.randomUUID() };
+  const [first, second] = await Promise.all([
+    api(base, 'POST', '/wallet/withdraw', request, token),
+    api(base, 'POST', '/wallet/withdraw', request, token),
+  ]);
+  assert.equal(first.transaction.id, second.transaction.id);
+  assert.equal(second.balance, 30000);
+  const resolve = `/admin/transactions/${first.transaction.id}/resolve`;
+  await api(base, 'POST', resolve, { decision: 'invalid' }, root.token, 400);
+  await api(base, 'POST', resolve, { decision: 'reject' }, root.token);
+  await api(base, 'POST', resolve, { decision: 'reject' }, root.token, 400);
+  assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.balance, 50000);
+  assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.id, user.id);
+});
+
+test('PostgreSQL persists wallet changes across restart', { skip: !process.env.SECURITY_TEST_DATABASE_URL }, async (t) => {
+  const database = new URL(process.env.SECURITY_TEST_DATABASE_URL);
+  assert.equal(database.hostname, '127.0.0.1', 'Use a disposable local PostgreSQL database.');
+  const env = { DATABASE_URL: database.href, ENABLE_TEST_PAYMENTS: 'false' };
+  const first = await startServer(t, env);
+  await assert.rejects(startServer(t, env), /Another instance owns the application state/);
+  const { user, token } = await makePlayer(first.base, '09120000601');
+  const root = await bootstrap(first.base);
+  await api(first.base, 'POST', '/wallet/deposit', { amount: 50000 }, token, 503);
+  await api(first.base, 'POST', '/wallet/deposit/verify', { status: 'successful' }, token, 503);
+  await api(first.base, 'POST', `/admin/users/${user.id}/adjust-balance`, { type: 'credit', amount: 40000 }, root.token);
+  await api(first.base, 'PUT', '/admin/site/settings', { minWithdraw: 10000 }, root.token);
+  const request = { amount: 20000, sheba: '2'.repeat(24), requestId: crypto.randomUUID() };
+  const withdrawal = await api(first.base, 'POST', '/wallet/withdraw', request, token);
+  await first.stop();
+
+  const second = await startServer(t, { ...env, NODE_ENV: 'production', ENABLE_TEST_OTP: 'true' });
+  await api(second.base, 'POST', '/auth/send-otp', { phone: '09120000602' }, undefined, 503);
+  await api(second.base, 'POST', '/wallet/deposit/verify', { status: 'successful' }, token, 503);
+  const replay = await api(second.base, 'POST', '/wallet/withdraw', request, token);
+  assert.equal(replay.balance, 20000);
+  assert.equal(replay.transaction.id, withdrawal.transaction.id);
+  const list = await api(second.base, 'GET', '/wallet/transactions', undefined, token);
+  assert.equal(list.transactions.length, 2);
+});

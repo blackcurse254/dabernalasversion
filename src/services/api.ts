@@ -110,7 +110,7 @@ export async function fetchTransactions(userId?: string): Promise<{ transactions
   return data;
 }
 
-export async function requestDeposit(payload: { userId: string; amount: number; gateway: string }): Promise<{ success: boolean; paymentUrl: string; trackingCode: string; amount: number }> {
+export async function requestDeposit(payload: { userId: string; amount: number; gateway: string }): Promise<{ success: boolean; trackingCode: string; amount: number }> {
   const res = await fetch(`${API_BASE}/wallet/deposit`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -121,7 +121,7 @@ export async function requestDeposit(payload: { userId: string; amount: number; 
   return data;
 }
 
-export async function verifyDeposit(payload: { userId: string; amount: number; trackingCode: string; status: 'successful' | 'failed' }): Promise<{ success: boolean; balance?: number; transaction?: Transaction; error?: string }> {
+export async function verifyDeposit(payload: { trackingCode: string; status: 'successful' | 'failed' }): Promise<{ success: boolean; balance?: number; transaction?: Transaction; error?: string }> {
   const res = await fetch(`${API_BASE}/wallet/deposit/verify`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -132,7 +132,7 @@ export async function verifyDeposit(payload: { userId: string; amount: number; t
   return data;
 }
 
-export async function requestWithdraw(payload: { userId: string; amount: number; sheba: string; cardHolder: string }): Promise<{ success: boolean; message: string; balance: number; transaction: Transaction }> {
+export async function requestWithdraw(payload: { userId: string; amount: number; sheba: string; cardHolder: string; requestId: string }): Promise<{ success: boolean; message: string; balance: number; transaction: Transaction }> {
   const res = await fetch(`${API_BASE}/wallet/withdraw`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -184,6 +184,7 @@ export async function bootstrapAdmin(payload: {
   username: string;
   phone: string;
   password: string;
+  bootstrapSecret: string;
 }): Promise<{ success: boolean; token: string; admin: AdminAccount }> {
   const res = await fetch(`${API_BASE}/admin/auth/bootstrap`, {
     method: 'POST',
