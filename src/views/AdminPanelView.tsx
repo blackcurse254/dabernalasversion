@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutDashboard,
   Grid,
@@ -164,6 +164,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [adjustType, setAdjustType] = useState<'credit' | 'debit'>('credit');
   const [adjustAmount, setAdjustAmount] = useState('50000');
   const [adjustNote, setAdjustNote] = useState('');
+  const adjustmentAttemptRef = useRef<{ details: string; id: string } | null>(null);
 
   // Managers state
   const [managers, setManagers] = useState<AdminAccount[]>([]);
@@ -482,11 +483,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     e.preventDefault();
     if (!adjustModalUser) return;
     try {
+      const amount = Number(adjustAmount);
+      const details = JSON.stringify([adjustModalUser.id, adjustType, amount, adjustNote]);
+      if (adjustmentAttemptRef.current?.details !== details) {
+        adjustmentAttemptRef.current = { details, id: crypto.randomUUID() };
+      }
       const res = await adjustUserBalance(adjustModalUser.id, {
         type: adjustType,
-        amount: Number(adjustAmount),
+        amount,
         note: adjustNote,
+        requestId: adjustmentAttemptRef.current.id,
       });
+      adjustmentAttemptRef.current = null;
       setUsersList((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
       setAllTxs((prev) => [res.transaction, ...prev]);
       setAdjustModalUser(null);
