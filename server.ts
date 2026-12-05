@@ -366,6 +366,17 @@ interface RoomChatMessage {
   time: string;
 }
 
+type IdempotentAction = 'ticket_purchase' | 'wheel_spin' | 'withdrawal' | 'admin_balance_adjustment';
+
+interface IdempotencyReceipt {
+  action: IdempotentAction;
+  actorId: string;
+  requestId: string;
+  fingerprint: string;
+  result: Record<string, unknown>;
+  createdAt: number;
+}
+
 // In-Memory Database (Clean Production Ready)
 const users: Map<string, User> = new Map();
 const otpStore = new Map<string, OtpChallenge>();
@@ -374,6 +385,7 @@ let legacyDepositCodes: string[] = [];
 const admins: Map<string, AdminAccountRecord> = new Map();
 const adminOtpStore = new Map<string, OtpChallenge>();
 const roomChats: Map<string, RoomChatMessage[]> = new Map();
+const idempotencyReceipts = new Map<string, IdempotencyReceipt>();
 
 const siteSettings: SiteSettings = {
   siteTitle: 'دبرنا لند',
@@ -662,6 +674,7 @@ interface PersistentState {
   rooms: GameRoom[];
   roomBags: Record<string, number[]>;
   processedDepositCodes?: string[];
+  idempotencyReceipts?: IdempotencyReceipt[];
   siteSettings: SiteSettings;
   roomChats: Record<string, RoomChatMessage[]>;
 }
@@ -680,6 +693,7 @@ function createPersistentState(): PersistentState {
     rooms: Array.from(rooms.values()).map((room) => ({ ...room, connectedPlayers: [] })),
     roomBags: Object.fromEntries(roomBags),
     processedDepositCodes: legacyDepositCodes,
+    idempotencyReceipts: Array.from(idempotencyReceipts.values()),
     siteSettings,
     roomChats: Object.fromEntries(roomChats),
   };
@@ -778,6 +792,20 @@ async function loadPersistentState() {
   roomBags.clear();
   for (const [roomId, bag] of Object.entries(state.roomBags || {})) roomBags.set(roomId, bag);
   legacyDepositCodes = state.processedDepositCodes || [];
+  idempotencyReceipts.clear();
+  for (const receipt of state.idempotencyReceipts || []) {
+    if (
+      receipt &&
+      typeof receipt.action === 'string' &&
+      typeof receipt.actorId === 'string' &&
+      typeof receipt.requestId === 'string' &&
+      typeof receipt.fingerprint === 'string' &&
+      receipt.result &&
+      typeof receipt.result === 'object'
+    ) {
+      idempotencyReceipts.set(idempotencyReceiptKey(receipt.action, receipt.actorId, receipt.requestId), receipt);
+    }
+  }
   Object.assign(siteSettings, state.siteSettings || {});
   roomChats.clear();
   for (const [roomId, messages] of Object.entries(state.roomChats || {})) roomChats.set(roomId, messages);
@@ -892,6 +920,8 @@ function drawNextBallForRoom(roomId: string): boolean {
     winners: publicWinners(room.winners),
   });
 
+  scheduleStatePersistence();
+
   if (room.winners.tombola || bag.length === 0) {
     room.status = 'ended';
     room.countdown = 12;
@@ -985,7 +1015,7 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           atNumber: drawnNum,
         };
         // Award user
-        awardUser(ticket.userId, room.line1Prize, `جایزه سطر اول (خط ۱) در ${room.name}`);
+        awardUser(ticket.userId, room.line1Prize, `جایزه سطر اول (خط ۱) در ${room.name}`, `${room.id}:line1`);
       }
     }
 
@@ -1001,7 +1031,7 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           ticketId: ticket.id,
           atNumber: drawnNum,
         };
-        awardUser(ticket.userId, room.line2Prize, `جایزه دو سطر (خط ۲) در ${room.name}`);
+        awardUser(ticket.userId, room.line2Prize, `جایزه دو سطر (خط ۲) در ${room.name}`, `${room.id}:line2`);
       }
     }
 
@@ -1016,22 +1046,28 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           ticketId: ticket.id,
           atNumber: drawnNum,
         };
-        awardUser(ticket.userId, room.tombolaPrize, `جایزه دبرنا کامل (تومبالا) در ${room.name}`);
+        awardUser(ticket.userId, room.tombolaPrize, `جایزه دبرنا کامل (تومبالا) در ${room.name}`, `${room.id}:tombola`);
       }
     }
   });
 }
 
-function awardUser(userId: string, amount: number, title: string) {
+function awardUser(userId: string, amount: number, title: string, prizeKey: string) {
+  const transactionId = `prize:${prizeKey}`;
+  if (transactions.some((tx) => tx.id === transactionId)) return true;
+
   const user = users.get(userId);
-  if (!user || !validMoney(amount) || !validMoney(user.balance + amount)) return;
+  if (!user || !validMoney(amount) || !validMoney(user.balance + amount)) {
+    console.error(`Could not credit prize ${prizeKey} to user ${userId}.`);
+    return false;
+  }
 
   user.balance += amount;
   user.stats.wins += 1;
   user.stats.totalWon += amount;
 
   const tx: Transaction = {
-    id: crypto.randomUUID(),
+    id: transactionId,
     userId,
     type: 'game_prize',
     amount,
@@ -1039,11 +1075,13 @@ function awardUser(userId: string, amount: number, title: string) {
     title,
     description: 'واریز آنی به کیف پول',
     date: 'لحظاتی پیش',
-    trackingCode: `PRIZE-${Math.floor(100000 + Math.random() * 900000)}`,
+    trackingCode: `PRIZE-${crypto.randomInt(100000, 999999)}`,
   };
   transactions.unshift(tx);
+  scheduleStatePersistence();
 
   emitBalance(user);
+  return true;
 }
 
 // ==========================================
@@ -1319,39 +1357,98 @@ function validMoney(amount: number, min = 0): boolean {
   return Number.isSafeInteger(amount) && amount >= min;
 }
 
+function isValidRequestId(value: unknown): value is string {
+  return typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function idempotencyReceiptKey(action: IdempotentAction, actorId: string, requestId: string): string {
+  return `${action}:${actorId}:${requestId}`;
+}
+
+function findIdempotencyReceipt(
+  action: IdempotentAction,
+  actorId: string,
+  requestId: string,
+  fingerprint: string,
+): { receipt?: IdempotencyReceipt; conflict: boolean } {
+  const receipt = idempotencyReceipts.get(idempotencyReceiptKey(action, actorId, requestId));
+  if (!receipt) return { conflict: false };
+  return { receipt, conflict: receipt.fingerprint !== fingerprint };
+}
+
+function saveIdempotencyReceipt(
+  action: IdempotentAction,
+  actorId: string,
+  requestId: string,
+  fingerprint: string,
+  result: Record<string, unknown>,
+): void {
+  const receipt: IdempotencyReceipt = {
+    action,
+    actorId,
+    requestId,
+    fingerprint,
+    result,
+    createdAt: Date.now(),
+  };
+  idempotencyReceipts.set(idempotencyReceiptKey(action, actorId, requestId), receipt);
+
+  // Keep the receipt store bounded while retaining recent retry protection.
+  if (idempotencyReceipts.size > 5000) {
+    const oldest = Array.from(idempotencyReceipts.entries())
+      .sort((a, b) => a[1].createdAt - b[1].createdAt)
+      .slice(0, idempotencyReceipts.size - 5000);
+    for (const [key] of oldest) idempotencyReceipts.delete(key);
+  }
+  scheduleStatePersistence();
+}
+
 // 8. Withdraw Request
 app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
   const authedUser = getAuthenticatedUser(req);
   if (!authedUser) return res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید' });
-  if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
 
   const { amount, sheba, cardHolder, requestId } = req.body || {};
-  if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId))) {
-    return res.sendStatus(400);
-  }
-  const transactionId = requestId ? `withdraw:${authedUser.id}:${requestId}` : crypto.randomUUID();
-  const prior = requestId && transactions.find((tx) => tx.id === transactionId && tx.type === 'withdraw');
-  if (prior) {
-    return res.json({
-      success: true,
-      message: 'درخواست برداشت قبلاً ثبت شده است.',
-      balance: authedUser.balance,
-      transaction: prior,
-    });
-  }
+  if (requestId !== undefined && !isValidRequestId(requestId)) return res.sendStatus(400);
+
   const numAmount = Number(amount);
   if (!validMoney(numAmount, siteSettings.minWithdraw)) {
     return res.status(400).json({ error: `حداقل مبلغ برداشت ${siteSettings.minWithdraw.toLocaleString('fa-IR')} تومان است` });
-  }
-  if (!validMoney(authedUser.balance - numAmount)) {
-    return res.status(400).json({ error: 'موجودی کیف پول شما کافی نمی‌باشد' });
   }
   const cleanSheba = normalizeDigits(sheba).replace(/\D/g, '');
   if (cleanSheba.length !== 24) {
     return res.status(400).json({ error: 'شماره شبا نامعتبر است (۲۴ رقم بدون IR)' });
   }
+  const cleanHolder = typeof cardHolder === 'string'
+    ? cardHolder.trim().slice(0, 60) || authedUser.name
+    : authedUser.name;
+  const fingerprint = JSON.stringify({ amount: numAmount, sheba: cleanSheba, cardHolder: cleanHolder });
 
-  authedUser.balance -= numAmount;
+  if (requestId) {
+    const priorReceipt = findIdempotencyReceipt('withdrawal', authedUser.id, requestId, fingerprint);
+    if (priorReceipt.conflict) {
+      return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای برداشت دیگری استفاده شده است.' });
+    }
+    if (priorReceipt.receipt) {
+      const priorTxId = priorReceipt.receipt.result.transactionId;
+      const priorTx = transactions.find((tx) => tx.id === priorTxId && tx.type === 'withdraw');
+      if (!priorTx) return res.status(409).json({ error: 'سوابق درخواست برداشت یافت نشد؛ با پشتیبانی تماس بگیرید.' });
+      return res.json({
+        success: true,
+        message: 'درخواست برداشت قبلاً ثبت شده است.',
+        balance: authedUser.balance,
+        transaction: priorTx,
+      });
+    }
+  }
+
+  if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
+  if (!validMoney(authedUser.balance - numAmount)) {
+    return res.status(400).json({ error: 'موجودی کیف پول شما کافی نمی‌باشد' });
+  }
+
+  const transactionId = requestId ? `withdraw:${authedUser.id}:${requestId}` : crypto.randomUUID();
   const tx: Transaction = {
     id: transactionId,
     userId: authedUser.id,
@@ -1359,12 +1456,17 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
     amount: numAmount,
     status: 'pending',
     title: 'درخواست برداشت وجه (پایا)',
-    description: `به نام ${typeof cardHolder === 'string' ? cardHolder.trim().slice(0, 60) || authedUser.name : authedUser.name} - شبا: IR${cleanSheba}`,
+    description: `به نام ${cleanHolder} - شبا: IR${cleanSheba}`,
     date: 'هم‌اکنون',
     trackingCode: `WTH-${Math.floor(100000 + Math.random() * 900000)}`,
     sheba: `IR${cleanSheba}`,
   };
+
+  authedUser.balance -= numAmount;
   transactions.unshift(tx);
+  if (requestId) {
+    saveIdempotencyReceipt('withdrawal', authedUser.id, requestId, fingerprint, { transactionId });
+  }
 
   return res.json({
     success: true,
@@ -1378,6 +1480,23 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
 app.post('/api/wheel/spin', (req: Request, res: Response) => {
   const authedUser = getAuthenticatedUser(req);
   if (!authedUser) return res.status(401).json({ error: 'ابتدا وارد حساب کاربری خود شوید' });
+
+  const { requestId } = req.body || {};
+  if (requestId !== undefined && !isValidRequestId(requestId)) return res.sendStatus(400);
+  const fingerprint = JSON.stringify({ userId: authedUser.id });
+  if (requestId) {
+    const prior = findIdempotencyReceipt('wheel_spin', authedUser.id, requestId, fingerprint);
+    if (prior.conflict) return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای چرخش دیگری استفاده شده است.' });
+    if (prior.receipt) {
+      return res.json({
+        success: true,
+        prize: prior.receipt.result.prize,
+        user: { balance: authedUser.balance, spinsLeft: authedUser.spinsLeft },
+        replayed: true,
+      });
+    }
+  }
+
   if (authedUser.isBanned) return res.status(403).json({ error: 'حساب کاربری شما مسدود شده است' });
   if (!siteSettings.wheelEnabled) {
     return res.status(403).json({ error: 'گردونه شانس موقتاً توسط مدیریت غیرفعال شده است' });
@@ -1453,6 +1572,10 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
     });
   } else if (selectedPrize.type === 'spin') {
     user.spinsLeft += selectedPrize.value;
+  }
+
+  if (requestId) {
+    saveIdempotencyReceipt('wheel_spin', user.id, requestId, fingerprint, { prize: selectedPrize });
   }
 
   return res.json({
@@ -2042,14 +2165,26 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
   const target = users.get(req.params.id);
   if (!target) return res.status(404).json({ error: 'کاربر یافت نشد.' });
 
-  const type = req.body?.type;
+  const { type, requestId } = req.body || {};
   if (type !== 'credit' && type !== 'debit') return res.sendStatus(400);
+  if (requestId !== undefined && !isValidRequestId(requestId)) return res.sendStatus(400);
   const amount = Number(req.body?.amount);
   const note = String(req.body?.note || '').trim().slice(0, 120);
 
   if (!validMoney(amount, 1000)) {
     return res.status(400).json({ error: 'مبلغ باید حداقل ۱،۰۰۰ تومان باشد.' });
   }
+  const fingerprint = JSON.stringify({ targetUserId: target.id, type, amount, note });
+  if (requestId) {
+    const prior = findIdempotencyReceipt('admin_balance_adjustment', admin.id, requestId, fingerprint);
+    if (prior.conflict) return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای تعدیل دیگری استفاده شده است.' });
+    if (prior.receipt) {
+      const priorTx = transactions.find((tx) => tx.id === prior.receipt!.result.transactionId);
+      if (!priorTx) return res.status(409).json({ error: 'سوابق تعدیل موجودی یافت نشد؛ با پشتیبانی تماس بگیرید.' });
+      return res.json({ success: true, user: target, transaction: priorTx, replayed: true });
+    }
+  }
+
   if (type === 'debit' && target.balance < amount) {
     return res.status(400).json({ error: 'موجودی فعلی کاربر کمتر از مبلغ کسر است.' });
   }
@@ -2059,7 +2194,7 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
   target.balance = adjusted;
 
   const tx: Transaction = {
-    id: crypto.randomUUID(),
+    id: requestId ? `admin-adjustment:${admin.id}:${requestId}` : crypto.randomUUID(),
     userId: target.id,
     type: type === 'credit' ? 'deposit' : 'withdraw',
     amount,
@@ -2070,6 +2205,9 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
     trackingCode: `ADM-${crypto.randomInt(100000, 999999)}`,
   };
   transactions.unshift(tx);
+  if (requestId) {
+    saveIdempotencyReceipt('admin_balance_adjustment', admin.id, requestId, fingerprint, { transactionId: tx.id });
+  }
 
   emitBalance(target);
   return res.json({ success: true, user: target, transaction: tx });
