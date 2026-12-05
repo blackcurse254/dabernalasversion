@@ -1368,6 +1368,10 @@ function isValidRequestId(value: unknown): value is string {
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
+function fingerprintPayload(value: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
 function idempotencyReceiptKey(action: IdempotentAction, actorId: string, requestId: string): string {
   return `${action}:${actorId}:${requestId}`;
 }
@@ -1429,7 +1433,7 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
   const cleanHolder = typeof cardHolder === 'string'
     ? cardHolder.trim().slice(0, 60) || authedUser.name
     : authedUser.name;
-  const fingerprint = JSON.stringify({ amount: numAmount, sheba: cleanSheba, cardHolder: cleanHolder });
+  const fingerprint = fingerprintPayload({ amount: numAmount, sheba: cleanSheba, cardHolder: cleanHolder });
 
   if (requestId) {
     const priorReceipt = findIdempotencyReceipt('withdrawal', authedUser.id, requestId, fingerprint);
@@ -1489,7 +1493,7 @@ app.post('/api/wheel/spin', (req: Request, res: Response) => {
 
   const { requestId } = req.body || {};
   if (requestId !== undefined && !isValidRequestId(requestId)) return res.sendStatus(400);
-  const fingerprint = JSON.stringify({ userId: authedUser.id });
+  const fingerprint = fingerprintPayload({ userId: authedUser.id });
   if (requestId) {
     const prior = findIdempotencyReceipt('wheel_spin', authedUser.id, requestId, fingerprint);
     if (prior.conflict) return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای چرخش دیگری استفاده شده است.' });
@@ -2180,7 +2184,7 @@ app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) =>
   if (!validMoney(amount, 1000)) {
     return res.status(400).json({ error: 'مبلغ باید حداقل ۱،۰۰۰ تومان باشد.' });
   }
-  const fingerprint = JSON.stringify({ targetUserId: target.id, type, amount, note });
+  const fingerprint = fingerprintPayload({ targetUserId: target.id, type, amount, note });
   if (requestId) {
     const prior = findIdempotencyReceipt('admin_balance_adjustment', admin.id, requestId, fingerprint);
     if (prior.conflict) return res.status(409).json({ error: 'شناسه این درخواست قبلاً برای تعدیل دیگری استفاده شده است.' });
@@ -2500,7 +2504,7 @@ io.on('connection', (socket: Socket) => {
     }
 
     const ticketsToBuy = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
-    const fingerprint = JSON.stringify({ roomId, count: ticketsToBuy });
+    const fingerprint = fingerprintPayload({ roomId, count: ticketsToBuy });
     const rejectPurchase = (message: string, retryable = false) => {
       socket.emit('error:message', { message, requestId, retryable });
     };
