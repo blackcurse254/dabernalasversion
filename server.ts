@@ -292,6 +292,10 @@ export interface GameRoom {
   line1Prize: number;
   line2Prize: number;
   tombolaPrize: number;
+  // Configured prizes at full room capacity; live prize fields above are scaled by sold cards.
+  baseLine1Prize?: number;
+  baseLine2Prize?: number;
+  baseTombolaPrize?: number;
   status: 'waiting' | 'playing' | 'ended';
   isPaused?: boolean;
   isEnabled?: boolean;
@@ -565,8 +569,52 @@ const initialRoomConfigs: Partial<GameRoom>[] = [
   },
 ];
 
+const PRIZE_POOL_REVENUE_LIMIT = 0.85;
+
+// The configured prize amounts represent a full room. Keep the existing 85%
+// maximum payout ratio and scale each prize by the number of cards actually sold.
+function isPrizePoolWithinRevenueLimit(
+  cardPrice: number,
+  maxCards: number,
+  line1Prize: number,
+  line2Prize: number,
+  tombolaPrize: number,
+): boolean {
+  const maxSales = cardPrice * maxCards;
+  const totalPrizes = line1Prize + line2Prize + tombolaPrize;
+  return Number.isSafeInteger(maxSales) &&
+    Number.isSafeInteger(totalPrizes) &&
+    totalPrizes <= Math.floor(maxSales * PRIZE_POOL_REVENUE_LIMIT);
+}
+
+function scalePrizeBySoldCards(basePrize: number, soldCards: number, maxCards: number): number {
+  const capacity = Math.max(1, Math.floor(maxCards));
+  const sold = Math.min(capacity, Math.max(0, Math.floor(soldCards)));
+  return Math.floor(basePrize * (sold / capacity));
+}
+
+function updateRoomPrizes(room: GameRoom): void {
+  const soldCards = Array.isArray(room.tickets) ? room.tickets.length : 0;
+  const baseLine1Prize = Number.isSafeInteger(room.baseLine1Prize)
+    ? Math.max(0, room.baseLine1Prize as number)
+    : Math.max(0, Number(room.line1Prize) || 0);
+  const baseLine2Prize = Number.isSafeInteger(room.baseLine2Prize)
+    ? Math.max(0, room.baseLine2Prize as number)
+    : Math.max(0, Number(room.line2Prize) || 0);
+  const baseTombolaPrize = Number.isSafeInteger(room.baseTombolaPrize)
+    ? Math.max(0, room.baseTombolaPrize as number)
+    : Math.max(0, Number(room.tombolaPrize) || 0);
+
+  room.baseLine1Prize = baseLine1Prize;
+  room.baseLine2Prize = baseLine2Prize;
+  room.baseTombolaPrize = baseTombolaPrize;
+  room.line1Prize = scalePrizeBySoldCards(baseLine1Prize, soldCards, room.maxCards);
+  room.line2Prize = scalePrizeBySoldCards(baseLine2Prize, soldCards, room.maxCards);
+  room.tombolaPrize = scalePrizeBySoldCards(baseTombolaPrize, soldCards, room.maxCards);
+}
+
 initialRoomConfigs.forEach((cfg) => {
-  rooms.set(cfg.id!, {
+  const room: GameRoom = {
     id: cfg.id!,
     name: cfg.name!,
     cardPrice: cfg.cardPrice!,
@@ -574,6 +622,9 @@ initialRoomConfigs.forEach((cfg) => {
     line1Prize: cfg.line1Prize!,
     line2Prize: cfg.line2Prize!,
     tombolaPrize: cfg.tombolaPrize!,
+    baseLine1Prize: cfg.line1Prize!,
+    baseLine2Prize: cfg.line2Prize!,
+    baseTombolaPrize: cfg.tombolaPrize!,
     status: 'waiting',
     isPaused: false,
     isEnabled: true,
@@ -584,7 +635,9 @@ initialRoomConfigs.forEach((cfg) => {
     connectedPlayers: [],
     participants: [],
     winners: {},
-  });
+  };
+  updateRoomPrizes(room);
+  rooms.set(room.id, room);
 });
 
 // Shuffled bag of 1..90
@@ -708,7 +761,19 @@ async function loadPersistentState() {
   for (const admin of state.admins) admins.set(admin.id, admin);
   rooms.clear();
   for (const room of state.rooms) {
-    rooms.set(room.id, { ...room, connectedPlayers: [] });
+    const restoredRoom: GameRoom = { ...room, connectedPlayers: [] };
+    // Backfill the full-capacity values for state saved before proportional prizes existed.
+    restoredRoom.baseLine1Prize = Number.isSafeInteger(restoredRoom.baseLine1Prize)
+      ? restoredRoom.baseLine1Prize
+      : restoredRoom.line1Prize;
+    restoredRoom.baseLine2Prize = Number.isSafeInteger(restoredRoom.baseLine2Prize)
+      ? restoredRoom.baseLine2Prize
+      : restoredRoom.line2Prize;
+    restoredRoom.baseTombolaPrize = Number.isSafeInteger(restoredRoom.baseTombolaPrize)
+      ? restoredRoom.baseTombolaPrize
+      : restoredRoom.tombolaPrize;
+    if (restoredRoom.status === 'waiting') updateRoomPrizes(restoredRoom);
+    rooms.set(restoredRoom.id, restoredRoom);
   }
   roomBags.clear();
   for (const [roomId, bag] of Object.entries(state.roomBags || {})) roomBags.set(roomId, bag);
@@ -765,6 +830,8 @@ function startGameForRoom(roomId: string) {
     return;
   }
 
+  // Snapshot the prize amounts from the sold-card count before the round begins.
+  updateRoomPrizes(room);
   room.status = 'playing';
   room.isPaused = false;
   room.countdown = 0;
@@ -790,6 +857,7 @@ function resetRoomToWaiting(roomId: string) {
   room.tickets = [];
   room.participants = [];
   room.winners = {};
+  updateRoomPrizes(room);
   roomBags.delete(roomId);
 
   scheduleStatePersistence();
@@ -1645,8 +1713,12 @@ app.post('/api/admin/rooms', (req: Request, res: Response) => {
   const tombolaPrize = Math.max(0, Number(req.body?.tombolaPrize) || 0);
   const countdown = Math.max(30, Math.min(600, Math.floor(Number(req.body?.countdown) || 180)));
 
-  if (!validMoney(cardPrice, 1000) || ![line1Prize, line2Prize, tombolaPrize].every((prize) => validMoney(prize))) {
-    return res.sendStatus(400);
+  if (
+    !validMoney(cardPrice, 1000) ||
+    ![line1Prize, line2Prize, tombolaPrize].every((prize) => validMoney(prize)) ||
+    !isPrizePoolWithinRevenueLimit(cardPrice, maxCards, line1Prize, line2Prize, tombolaPrize)
+  ) {
+    return res.status(400).json({ error: 'مجموع جوایز نمی‌تواند از ۸۵٪ فروش ظرفیت کامل اتاق بیشتر باشد.' });
   }
 
   if (!name) {
@@ -1659,9 +1731,12 @@ app.post('/api/admin/rooms', (req: Request, res: Response) => {
     name,
     cardPrice,
     maxCards,
-    line1Prize,
-    line2Prize,
-    tombolaPrize,
+    line1Prize: 0,
+    line2Prize: 0,
+    tombolaPrize: 0,
+    baseLine1Prize: line1Prize,
+    baseLine2Prize: line2Prize,
+    baseTombolaPrize: tombolaPrize,
     status: 'waiting',
     isPaused: false,
     isEnabled: true,
@@ -1674,7 +1749,9 @@ app.post('/api/admin/rooms', (req: Request, res: Response) => {
     winners: {},
   };
 
+  updateRoomPrizes(newRoom);
   rooms.set(roomId, newRoom);
+  scheduleStatePersistence();
   emitLobbyRooms();
   return res.json({ success: true, room: newRoom });
 });
@@ -1687,14 +1764,45 @@ app.put('/api/admin/rooms/:id', (req: Request, res: Response) => {
   if (!room) return res.status(404).json({ error: 'اتاق مورد نظر یافت نشد.' });
 
   const { name, cardPrice, maxCards, line1Prize, line2Prize, tombolaPrize, isEnabled } = req.body || {};
+  const nextCardPrice = validMoney(Number(cardPrice), 1000) ? Number(cardPrice) : room.cardPrice;
+  const nextMaxCards = Number.isFinite(Number(maxCards)) && Number(maxCards) >= 5
+    ? Math.min(100, Math.floor(Number(maxCards)))
+    : room.maxCards;
+  const nextBaseLine1Prize = validMoney(Number(line1Prize), 0)
+    ? Number(line1Prize)
+    : (room.baseLine1Prize ?? room.line1Prize);
+  const nextBaseLine2Prize = validMoney(Number(line2Prize), 0)
+    ? Number(line2Prize)
+    : (room.baseLine2Prize ?? room.line2Prize);
+  const nextBaseTombolaPrize = validMoney(Number(tombolaPrize), 0)
+    ? Number(tombolaPrize)
+    : (room.baseTombolaPrize ?? room.tombolaPrize);
+
+  if (
+    ![nextBaseLine1Prize, nextBaseLine2Prize, nextBaseTombolaPrize].every((prize) => validMoney(prize)) ||
+    !isPrizePoolWithinRevenueLimit(
+      nextCardPrice,
+      nextMaxCards,
+      nextBaseLine1Prize,
+      nextBaseLine2Prize,
+      nextBaseTombolaPrize,
+    )
+  ) {
+    return res.status(400).json({ error: 'مجموع جوایز نمی‌تواند از ۸۵٪ فروش ظرفیت کامل اتاق بیشتر باشد.' });
+  }
+
   if (typeof name === 'string' && name.trim()) room.name = name.trim().slice(0, 60);
-  if (validMoney(Number(cardPrice), 1000)) room.cardPrice = Number(cardPrice);
-  if (Number.isFinite(Number(maxCards)) && Number(maxCards) >= 5) room.maxCards = Math.min(100, Math.floor(Number(maxCards)));
-  if (validMoney(Number(line1Prize), 0)) room.line1Prize = Number(line1Prize);
-  if (validMoney(Number(line2Prize), 0)) room.line2Prize = Number(line2Prize);
-  if (validMoney(Number(tombolaPrize), 0)) room.tombolaPrize = Number(tombolaPrize);
+  room.cardPrice = nextCardPrice;
+  room.maxCards = nextMaxCards;
+  room.baseLine1Prize = nextBaseLine1Prize;
+  room.baseLine2Prize = nextBaseLine2Prize;
+  room.baseTombolaPrize = nextBaseTombolaPrize;
   if (typeof isEnabled === 'boolean') room.isEnabled = isEnabled;
 
+  // Prize amounts are recalculated only while waiting; active/ended rounds keep their snapshot.
+  if (room.status === 'waiting') updateRoomPrizes(room);
+
+  scheduleStatePersistence();
   emitRoomState(room);
   emitLobbyRooms();
   return res.json({ success: true, room });
@@ -2334,6 +2442,9 @@ io.on('connection', (socket: Socket) => {
         cardsCount: ticketsToBuy,
       });
     }
+
+    // Recalculate the live prize amounts from the actual sold-card count.
+    updateRoomPrizes(room);
 
     // Notify user with their new tickets and updated balance
     scheduleStatePersistence();
