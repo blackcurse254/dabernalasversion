@@ -449,14 +449,37 @@ test('PostgreSQL persists wallet changes across restart', { skip: !process.env.S
   await api(first.base, 'PUT', '/admin/site/settings', { minWithdraw: 10000 }, root.token);
   const request = { amount: 20000, sheba: '2'.repeat(24), requestId: crypto.randomUUID() };
   const withdrawal = await api(first.base, 'POST', '/wallet/withdraw', request, token);
+  const adjustment = {
+    type: 'credit',
+    amount: 10000,
+    note: 'persisted idempotency check',
+    requestId: crypto.randomUUID(),
+  };
+  const firstAdjustment = await api(
+    first.base,
+    'POST',
+    `/admin/users/${user.id}/adjust-balance`,
+    adjustment,
+    root.token,
+  );
   await first.stop();
 
   const second = await startServer(t, { ...env, NODE_ENV: 'production', ENABLE_TEST_OTP: 'true' });
   await api(second.base, 'POST', '/auth/send-otp', { phone: '09120000602' }, undefined, 503);
   await api(second.base, 'POST', '/wallet/deposit/verify', { status: 'successful' }, token, 503);
+  const adjustmentReplay = await api(
+    second.base,
+    'POST',
+    `/admin/users/${user.id}/adjust-balance`,
+    adjustment,
+    root.token,
+  );
+  assert.equal(adjustmentReplay.transaction.id, firstAdjustment.transaction.id);
+  assert.equal(adjustmentReplay.user.balance, 30000);
+
   const replay = await api(second.base, 'POST', '/wallet/withdraw', request, token);
-  assert.equal(replay.balance, 20000);
+  assert.equal(replay.balance, 30000);
   assert.equal(replay.transaction.id, withdrawal.transaction.id);
   const list = await api(second.base, 'GET', '/wallet/transactions', undefined, token);
-  assert.equal(list.transactions.length, 2);
+  assert.equal(list.transactions.length, 3);
 });
