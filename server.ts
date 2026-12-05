@@ -297,6 +297,7 @@ export interface GameRoom {
   baseLine2Prize?: number;
   baseTombolaPrize?: number;
   status: 'waiting' | 'playing' | 'ended';
+  roundId?: string;
   isPaused?: boolean;
   isEnabled?: boolean;
   countdown: number;
@@ -787,6 +788,9 @@ async function loadPersistentState() {
       ? restoredRoom.baseTombolaPrize
       : restoredRoom.tombolaPrize;
     if (restoredRoom.status === 'waiting') updateRoomPrizes(restoredRoom);
+    if (restoredRoom.status === 'playing' && !restoredRoom.roundId) {
+      restoredRoom.roundId = crypto.randomUUID();
+    }
     rooms.set(restoredRoom.id, restoredRoom);
   }
   roomBags.clear();
@@ -858,6 +862,8 @@ function startGameForRoom(roomId: string) {
     return;
   }
 
+  // Give every round a unique identity so prize credits cannot collide across resets.
+  room.roundId = crypto.randomUUID();
   // Snapshot the prize amounts from the sold-card count before the round begins.
   updateRoomPrizes(room);
   room.status = 'playing';
@@ -1015,7 +1021,7 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           atNumber: drawnNum,
         };
         // Award user
-        awardUser(ticket.userId, room.line1Prize, `جایزه سطر اول (خط ۱) در ${room.name}`, `${room.id}:line1`);
+        awardUser(ticket.userId, room.line1Prize, `جایزه سطر اول (خط ۱) در ${room.name}`, `${room.id}:${room.roundId || 'legacy'}:line1`);
       }
     }
 
@@ -1031,7 +1037,7 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           ticketId: ticket.id,
           atNumber: drawnNum,
         };
-        awardUser(ticket.userId, room.line2Prize, `جایزه دو سطر (خط ۲) در ${room.name}`, `${room.id}:line2`);
+        awardUser(ticket.userId, room.line2Prize, `جایزه دو سطر (خط ۲) در ${room.name}`, `${room.id}:${room.roundId || 'legacy'}:line2`);
       }
     }
 
@@ -1046,7 +1052,7 @@ function checkTicketWins(room: GameRoom, drawnNum: number) {
           ticketId: ticket.id,
           atNumber: drawnNum,
         };
-        awardUser(ticket.userId, room.tombolaPrize, `جایزه دبرنا کامل (تومبالا) در ${room.name}`, `${room.id}:tombola`);
+        awardUser(ticket.userId, room.tombolaPrize, `جایزه دبرنا کامل (تومبالا) در ${room.name}`, `${room.id}:${room.roundId || 'legacy'}:tombola`);
       }
     }
   });
