@@ -225,6 +225,71 @@ test('sandbox intent and withdrawal retries apply each balance change once', asy
   assert.equal((await api(base, 'GET', '/auth/me', undefined, token)).user.id, user.id);
 });
 
+test('room prizes scale with sold cards and stay fixed for the active round', async (t) => {
+  const { base } = await startServer(t);
+  const { user, token } = await makePlayer(base, '09120000701');
+  const root = await bootstrap(base);
+  await api(base, 'POST', `/admin/users/${user.id}/adjust-balance`,
+    { type: 'credit', amount: 1_000_000 }, root.token);
+
+  const initial = await api(base, 'GET', '/rooms');
+  const room = initial.rooms.find((item) => item.id === 'room_5k');
+  assert.ok(room);
+  assert.equal(room.line1Prize, 0);
+  assert.equal(room.tombolaPrize, 0);
+  assert.equal(room.baseLine1Prize, 12_750);
+  assert.equal(room.baseTombolaPrize, 114_750);
+
+  const socket = await connect(t, base, token);
+  const joined = event(socket, 'room:state');
+  socket.emit('join:room', { roomId: room.id });
+  await joined;
+
+  async function buyCards(count) {
+    const bought = event(socket, 'ticket:bought');
+    socket.emit('buy:ticket', { roomId: room.id, count });
+    await bought;
+    const snapshot = await api(base, 'GET', '/rooms');
+    return snapshot.rooms.find((item) => item.id === room.id);
+  }
+
+  let current = await buyCards(1);
+  assert.equal(current.line1Prize, 425);
+  assert.equal(current.tombolaPrize, 3_825);
+  assert.equal(current.line1Prize + current.tombolaPrize, 4_250);
+
+  current = await buyCards(6);
+  current = await buyCards(3);
+  assert.equal(current.participants.reduce((sum, player) => sum + player.cardsCount, 0), 10);
+  assert.equal(current.line1Prize, 4_250);
+  assert.equal(current.tombolaPrize, 38_250);
+  assert.equal(current.line1Prize + current.tombolaPrize, 42_500);
+
+  const started = event(socket, 'room:state', (state) => state.status === 'playing');
+  socket.emit('start:game_now', { roomId: room.id });
+  await started;
+
+  await api(base, 'PUT', `/admin/rooms/${room.id}`,
+    { line1Prize: 6_000, tombolaPrize: 54_000 }, root.token);
+  let locked = (await api(base, 'GET', '/rooms')).rooms.find((item) => item.id === room.id);
+  assert.equal(locked.line1Prize, 4_250);
+  assert.equal(locked.tombolaPrize, 38_250);
+  assert.equal(locked.baseLine1Prize, 6_000);
+  assert.equal(locked.baseTombolaPrize, 54_000);
+
+  await api(base, 'POST', `/admin/rooms/${room.id}/control`, { action: 'reset' }, root.token);
+  current = (await api(base, 'GET', '/rooms')).rooms.find((item) => item.id === room.id);
+  assert.equal(current.line1Prize, 0);
+  assert.equal(current.tombolaPrize, 0);
+
+  current = await buyCards(1);
+  assert.equal(current.line1Prize, 200);
+  assert.equal(current.tombolaPrize, 1_800);
+
+  await api(base, 'PUT', `/admin/rooms/${room.id}`,
+    { line1Prize: 100_000, tombolaPrize: 100_000 }, root.token, 400);
+});
+
 test('PostgreSQL persists wallet changes across restart', { skip: !process.env.SECURITY_TEST_DATABASE_URL }, async (t) => {
   const database = new URL(process.env.SECURITY_TEST_DATABASE_URL);
   assert.equal(database.hostname, '127.0.0.1', 'Use a disposable local PostgreSQL database.');
