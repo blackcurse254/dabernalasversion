@@ -143,11 +143,11 @@ export async function requestWithdraw(payload: { userId: string; amount: number;
   return data;
 }
 
-export async function spinWheel(userId: string): Promise<{ success: boolean; prize: { index: number; type: string; value: number; label: string }; user: { balance: number; spinsLeft: number } }> {
+export async function spinWheel(userId: string, requestId: string): Promise<{ success: boolean; prize: { index: number; type: string; value: number; label: string }; user: { balance: number; spinsLeft: number }; replayed?: boolean }> {
   const res = await fetch(`${API_BASE}/wheel/spin`, {
     method: 'POST',
     headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ userId }),
+    body: JSON.stringify({ userId, requestId }),
   });
   const data = await parseJsonSafe(res);
   if (!res.ok) throw new Error(data.error || 'خطا در چرخاندن گردونه');
@@ -407,7 +407,7 @@ export async function toggleBanUser(userId: string): Promise<{ success: boolean;
 
 export async function adjustUserBalance(
   userId: string,
-  payload: { type: 'credit' | 'debit'; amount: number; note: string }
+  payload: { type: 'credit' | 'debit'; amount: number; note: string; requestId: string }
 ): Promise<{ success: boolean; user: User; transaction: Transaction }> {
   const res = await fetch(`${API_BASE}/admin/users/${encodeURIComponent(userId)}/adjust-balance`, {
     method: 'POST',
