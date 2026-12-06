@@ -52,3 +52,6 @@ jobs:
 
       - name: Build production assets
         run: npm run build
+
+      - name: Smoke-test API startup and room listing
+        run: npm run smoke-test
